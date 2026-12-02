@@ -99,6 +99,12 @@
     {{-- Totals --}}
     <div class="row"><span>Total Qty</span><span>{{ $qty($order->items->sum('qty')) }}</span></div>
     <div class="row"><span>Subtotal</span><span>{{ $rp($order->subtotal ?? $order->total) }}</span></div>
+    @if((float) $order->discount_amount > 0)
+    <div class="row"><span>Diskon</span><span>-{{ $rp($order->discount_amount) }}</span></div>
+    @endif
+    @if((float) $order->shipping_charge > 0)
+    <div class="row"><span>Ongkir</span><span>{{ $rp($order->shipping_charge) }}</span></div>
+    @endif
     <div class="total-row"><span>TOTAL</span><span>{{ $rp($order->total) }}</span></div>
 
     @if($isProforma)

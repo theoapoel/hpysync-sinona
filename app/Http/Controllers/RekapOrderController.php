@@ -47,6 +47,8 @@ class RekapOrderController extends Controller
                 // Permintaan otomatis dari DO tidak dihitung di sini — qty-nya
                 // sudah terhitung di kolom Delivery Order, kalau ikut jadi dobel.
                 ->whereNull('stock_requests.delivery_order_id')
+                // Kartu kasir hanya info — bukan pesanan produksi.
+                ->whereNull('stock_requests.transaction_id')
                 ->select(
                     'stock_request_items.item_name',
                     'stock_request_items.item_code',

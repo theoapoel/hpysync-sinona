@@ -118,6 +118,12 @@ class ThermalPrintService
         // ── Totals ──────────────────────────────────
         $printer->text($this->twoCol('Total Qty', $this->qty($order->items->sum('qty'))));
         $printer->text($this->twoCol('Subtotal', $this->rp($order->subtotal ?? $order->total)));
+        if ((float) $order->discount_amount > 0) {
+            $printer->text($this->twoCol('Diskon', '-'.$this->rp($order->discount_amount)));
+        }
+        if ((float) $order->shipping_charge > 0) {
+            $printer->text($this->twoCol('Ongkir', $this->rp($order->shipping_charge)));
+        }
         $printer->setEmphasis(true);
         $printer->text($this->twoCol('TOTAL', $this->rp($order->total)));
         $printer->setEmphasis(false);
@@ -398,6 +404,9 @@ class ThermalPrintService
         }
         if ($transaction->pb1_amount > 0) {
             $printer->text($this->twoCol('PB1 (' . rtrim(rtrim(number_format($transaction->pb1_pct, 2), '0'), '.') . '%)', $this->rp($transaction->pb1_amount)));
+        }
+        if ($transaction->shipping_charge > 0) {
+            $printer->text($this->twoCol('Ongkir', $this->rp($transaction->shipping_charge)));
         }
 
         $printer->text($this->divider());

@@ -17,7 +17,7 @@
 {{-- Filter --}}
 <div class="card mb-4">
     <div class="card-body">
-        <div style="display:grid;grid-template-columns:1fr 1fr auto auto;gap:12px;align-items:flex-end">
+        <div style="display:grid;grid-template-columns:1fr 1fr auto auto auto;gap:12px;align-items:flex-end">
             <div class="form-group" style="margin-bottom:0">
                 <label class="form-label">Dari Tanggal</label>
                 <input type="date" id="dateFrom" class="form-control"
@@ -28,6 +28,14 @@
                 <label class="form-label">Sampai Tanggal</label>
                 <input type="date" id="dateTo" class="form-control"
                     value="{{ now()->format('Y-m-d') }}" @disabled($dateLocked)>
+            </div>
+            <div class="form-group" style="margin-bottom:0">
+                <label class="form-label">Sumber</label>
+                <select id="source" class="form-control" @disabled($scopedToUser)>
+                    <option value="all">Semua (POS + DO)</option>
+                    <option value="pos">Kasir (POS Invoice)</option>
+                    <option value="do">Delivery Order</option>
+                </select>
             </div>
             <div class="form-group" style="margin-bottom:0">
                 <label class="form-label">POS Profile</label>
@@ -124,6 +132,43 @@
             </div>
         </div>
     </div>
+
+    {{-- DO Belum Dibayar --}}
+    <div class="card" id="unpaidCard" style="margin-top:20px;display:none">
+        <div class="card-header">
+            <div class="card-title"><i class="fas fa-hourglass-half" style="color:#EA4335"></i> DO Belum Dibayar</div>
+            <span class="text-sm text-muted">Tanggal = tanggal DO · sisa tagihan dari Sales Invoice</span>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr>
+                    <th>Tgl DO</th><th>No. DO</th><th>Pelanggan</th>
+                    <th style="text-align:right">Total</th><th style="text-align:right">Dibayar</th><th style="text-align:right">Sisa</th>
+                    <th>Sales Invoice</th><th>Ket.</th>
+                </tr></thead>
+                <tbody id="unpaidBody"></tbody>
+                <tfoot id="unpaidFoot"></tfoot>
+            </table>
+        </div>
+    </div>
+
+    {{-- Rincian Pembayaran DO --}}
+    <div class="card" id="doCard" style="margin-top:20px;display:none">
+        <div class="card-header">
+            <div class="card-title"><i class="fas fa-truck text-blue"></i> Rincian Pembayaran DO</div>
+            <span class="text-sm text-muted">Dikelompokkan menurut tanggal bayar · Tgl Input = kapan pembayaran dicatat</span>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead><tr>
+                    <th style="white-space:nowrap">Tgl Bayar</th><th style="white-space:nowrap">Tgl Input</th><th>No. DO</th><th>Pelanggan</th><th>Metode</th>
+                    <th style="text-align:right">Jumlah</th><th>Payment Entry</th>
+                </tr></thead>
+                <tbody id="doBody"></tbody>
+                <tfoot id="doFoot"></tfoot>
+            </table>
+        </div>
+    </div>
 </div>
 @endsection
 
@@ -172,6 +217,7 @@ async function fetchReport() {
     const dateFrom = document.getElementById('dateFrom').value;
     const dateTo   = document.getElementById('dateTo').value;
     const profile  = document.getElementById('posProfile').value.trim();
+    const source   = document.getElementById('source').value;
 
     if (!dateFrom || !dateTo) {
         alert('Pilih rentang tanggal terlebih dahulu.');
@@ -190,7 +236,7 @@ async function fetchReport() {
         const res = await fetch('{{ route("mop-report.fetch") }}', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': CSRF },
-            body: JSON.stringify({ date_from: dateFrom, date_to: dateTo, pos_profile: profile }),
+            body: JSON.stringify({ date_from: dateFrom, date_to: dateTo, pos_profile: profile, source: source }),
         });
         const json = await res.json();
         if (!json.success) throw new Error(json.error || 'Gagal mengambil data dari ERP HPY.');
@@ -216,6 +262,9 @@ function renderResult(json) {
     const modes = json.modes || [];
     const rows  = json.rows  || [];
 
+    renderUnpaid(json);
+    renderDoPayments(json);
+
     if (!rows.length || !modes.length) {
         document.getElementById('emptyState').style.display = 'block';
         document.getElementById('matrixWrap').style.display = 'none';
@@ -227,6 +276,50 @@ function renderResult(json) {
     renderSummary(json);
     renderMatrix(json);
     renderCashier(json);
+}
+
+function renderUnpaid(json) {
+    const list = json.do_unpaid || [];
+    const card = document.getElementById('unpaidCard');
+    if (!list.length) { card.style.display = 'none'; return; }
+    card.style.display = 'block';
+    let body = '', total = 0;
+    list.forEach(u => {
+        total += u.outstanding;
+        body += `<tr><td>${esc2(u.date)}</td><td class="font-medium">${esc2(u.order_no)}</td><td>${esc2(u.customer)}</td>`
+              + `<td style="text-align:right" class="money">${fmt(u.total)}</td>`
+              + `<td style="text-align:right" class="money">${u.paid ? fmt(u.paid) : '<span class="text-muted">-</span>'}</td>`
+              + `<td style="text-align:right;color:#EA4335" class="money font-medium">${fmt(u.outstanding)}</td>`
+              + `<td class="text-muted">${esc2(u.sales_invoice)}</td>`
+              + `<td>${u.paid ? 'Sebagian' : 'Belum bayar'}${u.receivable ? ' · Piutang' : ''}</td></tr>`;
+    });
+    document.getElementById('unpaidBody').innerHTML = body;
+    document.getElementById('unpaidFoot').innerHTML =
+        `<tr style="border-top:2px solid #DADCE0;font-weight:600"><td colspan="5">Total (${list.length} DO)</td>`
+      + `<td style="text-align:right;color:#EA4335" class="money">${fmt(total)}</td><td colspan="2"></td></tr>`;
+}
+
+function esc2(v) {
+    return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function renderDoPayments(json) {
+    const list = json.do_payments || [];
+    const card = document.getElementById('doCard');
+    if (!list.length) { card.style.display = 'none'; return; }
+    card.style.display = 'block';
+    let body = '', total = 0;
+    list.forEach(p => {
+        total += p.amount;
+        const beda = p.input_at && String(p.input_at).slice(0, 10) !== String(p.date);
+        body += `<tr><td style="white-space:nowrap">${esc2(p.date)}</td><td class="${beda ? 'font-medium' : 'text-muted'}"${beda ? ' style="white-space:nowrap;color:#EA8600" title="Diinput pada tanggal yang berbeda dari tanggal bayar"' : ' style="white-space:nowrap"'}>${esc2(p.input_at)}</td><td class="font-medium">${esc2(p.orders) || '<span class="text-muted">-</span>'}</td>`
+              + `<td>${esc2(p.customer)}</td><td>${esc2(p.mode)}</td>`
+              + `<td style="text-align:right" class="money">${fmt(p.amount)}</td><td class="text-muted">${esc2(p.payment_entry)}</td></tr>`;
+    });
+    document.getElementById('doBody').innerHTML = body;
+    document.getElementById('doFoot').innerHTML =
+        `<tr style="border-top:2px solid #DADCE0;font-weight:600"><td colspan="5">Total (${list.length} pembayaran)</td>`
+      + `<td style="text-align:right" class="money text-blue">${fmt(total)}</td><td></td></tr>`;
 }
 
 function renderSummary(json) {
@@ -261,7 +354,10 @@ function renderMatrix(json) {
         head += `<th style="text-align:right">
             <span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${PAY_COLORS[i % PAY_COLORS.length]};margin-right:5px"></span>${m}</th>`;
     });
-    head += '<th style="text-align:right">Total Hari</th></tr>';
+    head += '<th style="text-align:right">Total Hari</th>';
+    const hasUnpaid = ((json.totals.unpaid || {}).count || 0) > 0;
+    if (hasUnpaid) head += '<th style="text-align:right;color:#EA4335">Belum Dibayar</th>';
+    head += '</tr>';
     document.getElementById('matrixHead').innerHTML = head;
 
     // Body
@@ -273,7 +369,12 @@ function renderMatrix(json) {
             const c = r.cells[m] || { total: 0, count: 0 };
             body += `<td style="text-align:right" class="money">${c.total ? fmt(c.total) : '<span class="text-muted">-</span>'}</td>`;
         });
-        body += `<td style="text-align:right" class="money font-medium">${fmt(r.total)}</td></tr>`;
+        body += `<td style="text-align:right" class="money font-medium">${fmt(r.total)}</td>`;
+        if (hasUnpaid) {
+            const u = r.unpaid || { total: 0, count: 0 };
+            body += `<td style="text-align:right;color:#EA4335" class="money">${u.total ? fmt(u.total) + ' <span class="text-muted">(' + u.count + ' DO)</span>' : '<span class="text-muted">-</span>'}</td>`;
+        }
+        body += '</tr>';
     });
     document.getElementById('matrixBody').innerHTML = body;
 
@@ -284,7 +385,9 @@ function renderMatrix(json) {
     modes.forEach(m => {
         foot += `<td style="text-align:right" class="money">${fmt((per[m] || {}).total)}</td>`;
     });
-    foot += `<td style="text-align:right" class="money text-blue">${fmt(json.totals.grand_total)}</td></tr>`;
+    foot += `<td style="text-align:right" class="money text-blue">${fmt(json.totals.grand_total)}</td>`;
+    if (hasUnpaid) foot += `<td style="text-align:right;color:#EA4335" class="money">${fmt(json.totals.unpaid.total)} <span class="text-muted">(${json.totals.unpaid.count} DO)</span></td>`;
+    foot += '</tr>';
     document.getElementById('matrixFoot').innerHTML = foot;
 }
 
@@ -334,14 +437,16 @@ function exportCsv() {
     const esc   = v => `"${String(v).replace(/"/g, '""')}"`;
 
     const lines = [];
-    lines.push(['Tanggal', 'Transaksi', ...modes, 'Total Hari'].map(esc).join(sep));
+    const hasUnpaid = ((lastData.totals.unpaid || {}).count || 0) > 0;
+    lines.push(['Tanggal', 'Transaksi', ...modes, 'Total Hari', ...(hasUnpaid ? ['Belum Dibayar'] : [])].map(esc).join(sep));
     lastData.rows.forEach(r => {
         const cells = modes.map(m => (r.cells[m] || {}).total || 0);
-        lines.push([r.date, r.tx_count, ...cells, r.total].map(esc).join(sep));
+        lines.push([r.date, r.tx_count, ...cells, r.total, ...(hasUnpaid ? [(r.unpaid || {}).total || 0] : [])].map(esc).join(sep));
     });
     const per = lastData.totals.per_mode;
     const totalRow = ['Total', lastData.totals.grand_count,
-        ...modes.map(m => (per[m] || {}).total || 0), lastData.totals.grand_total];
+        ...modes.map(m => (per[m] || {}).total || 0), lastData.totals.grand_total,
+        ...(hasUnpaid ? [lastData.totals.unpaid.total] : [])];
     lines.push(totalRow.map(esc).join(sep));
 
     // Rekap per Kasir
@@ -353,6 +458,20 @@ function exportCsv() {
             const cells = modes.map(m => (r.cells[m] || {}).total || 0);
             lines.push([r.cashier, r.count, ...cells, r.total].map(esc).join(sep));
         });
+    }
+
+    const doList = lastData.do_payments || [];
+    if (doList.length) {
+        lines.push('');
+        lines.push(['Tgl Bayar', 'Tgl Input', 'No. DO', 'Pelanggan', 'Metode', 'Jumlah', 'Payment Entry'].map(esc).join(sep));
+        doList.forEach(p => lines.push([p.date, p.input_at, p.orders, p.customer, p.mode, p.amount, p.payment_entry].map(esc).join(sep)));
+    }
+
+    const unpaid = lastData.do_unpaid || [];
+    if (unpaid.length) {
+        lines.push('');
+        lines.push(['Tgl DO', 'No. DO', 'Pelanggan', 'Total', 'Sudah Dibayar', 'Sisa Tagihan', 'Sales Invoice', 'Piutang'].map(esc).join(sep));
+        unpaid.forEach(u => lines.push([u.date, u.order_no, u.customer, u.total, u.paid, u.outstanding, u.sales_invoice, u.receivable ? 'Ya' : 'Tidak'].map(esc).join(sep)));
     }
 
     const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });

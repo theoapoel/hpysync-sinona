@@ -52,7 +52,7 @@
     <div class="table-wrap">
         <table>
             <thead><tr>
-                <th>No. Order</th><th>Customer</th><th>Tgl Kirim</th>
+                <th>No. Order</th><th>Customer</th><th>Tgl Input</th><th>Tgl Kirim</th>
                 <th>Jadwal Produksi</th>
                 <th>Tujuan</th><th>Total</th><th>Status</th><th>Status Bayar</th><th>ERP SO</th><th></th>
             </tr></thead>
@@ -66,6 +66,11 @@
             <tr>
                 <td><a href="{{ route('delivery-orders.show', $order) }}" class="text-blue font-medium">{{ $order->order_no }}</a></td>
                 <td>{{ $order->customer?->name ?? '-' }}</td>
+                @php $inputBeda = $order->order_date && $order->created_at && $order->order_date->toDateString() !== $order->created_at->toDateString(); @endphp
+                <td style="white-space:nowrap" @if($inputBeda) title="Tanggal pesan {{ $order->order_date->isoFormat('D MMM Y') }} berbeda dari tanggal input" @endif>
+                    <div style="{{ $inputBeda ? 'color:#EA8600;font-weight:600' : '' }}">{{ $order->created_at?->isoFormat('D MMM Y') ?? '-' }}</div>
+                    <div class="text-muted" style="font-size:11px">{{ $order->created_at?->format('H:i') }}@if($inputBeda) &bull; pesan {{ $order->order_date->isoFormat('D MMM') }}@endif</div>
+                </td>
                 <td>{{ $order->delivery_date->isoFormat('D MMM Y') }}</td>
                 <td>
                     @if($order->kitchen_scheduled_at)
@@ -113,7 +118,7 @@
                 </td>
             </tr>
             @empty
-            <tr><td colspan="10" style="text-align:center;padding:40px;color:#80868B">Belum ada delivery order</td></tr>
+            <tr><td colspan="11" style="text-align:center;padding:40px;color:#80868B">Belum ada delivery order</td></tr>
             @endforelse
             </tbody>
         </table>

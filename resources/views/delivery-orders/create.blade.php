@@ -118,9 +118,32 @@
                     <span>Produk</span><span>Qty</span><span>Harga</span><span>Subtotal</span><span></span>
                 </div>
                 <div id="itemsContainer" style="padding:12px 16px"></div>
-                <div style="padding:12px 16px;border-top:1px solid var(--border);text-align:right">
-                    <span class="text-muted text-sm">Total Order: </span>
-                    <span id="orderTotal" class="money font-bold text-blue" style="font-size:16px">Rp 0</span>
+                <div style="padding:12px 16px;border-top:1px solid var(--border)">
+                    <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-bottom:8px">
+                        <span class="text-muted text-sm">Subtotal Barang</span>
+                        <span id="itemsSubtotal" class="money font-medium" style="min-width:130px;text-align:right">Rp 0</span>
+                    </div>
+                    <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                        <span class="text-muted text-sm">Diskon</span>
+                        <select name="discount_type" id="discountType" class="form-control" style="width:86px;font-size:13px" onchange="recalcAll()">
+                            <option value="amount" {{ old('discount_type', 'amount') === 'amount' ? 'selected' : '' }}>Rp</option>
+                            <option value="percent" {{ old('discount_type') === 'percent' ? 'selected' : '' }}>%</option>
+                        </select>
+                        <input type="number" name="discount_value" id="discountValue" class="form-control" min="0" step="any"
+                            value="{{ old('discount_value', 0) }}" style="width:130px;text-align:right;font-size:13px" oninput="recalcAll()">
+                        <span id="discountAmountText" class="money" style="min-width:130px;text-align:right;color:var(--red)">- Rp 0</span>
+                    </div>
+                    <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                        <span class="text-muted text-sm">Ongkir</span>
+                        <input type="number" name="shipping_charge" id="shippingCharge" class="form-control" min="0" step="1"
+                            value="{{ old('shipping_charge', 0) }}" style="width:130px;text-align:right;font-size:13px" oninput="recalcAll()">
+                        <span id="shippingChargeText" class="money" style="min-width:130px;text-align:right">Rp 0</span>
+                    </div>
+                    @error('discount_value')<div style="text-align:right;color:var(--red);font-size:12px;margin-bottom:6px">{{ $message }}</div>@enderror
+                    <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;padding-top:8px;border-top:1px solid var(--border)">
+                        <span class="text-muted text-sm">Total Order</span>
+                        <span id="orderTotal" class="money font-bold text-blue" style="font-size:16px;min-width:130px;text-align:right">Rp 0</span>
+                    </div>
                 </div>
             </div>
         </div>
@@ -411,7 +434,17 @@ function recalcAll() {
         const qty   = parseFloat(row.querySelector('.item-qty')?.value || 0);
         total += price * qty;
     });
-    document.getElementById('orderTotal').textContent = fmt(total);
+    // Diskon & ongkir dibulatkan ke rupiah utuh — sama dengan yang disimpan server
+    // dan dikirim ke ERP HPY.
+    const dType = document.getElementById('discountType')?.value || 'amount';
+    const dVal  = parseFloat(document.getElementById('discountValue')?.value || 0) || 0;
+    let discount = dType === 'percent' ? Math.round(total * dVal / 100) : Math.round(dVal);
+    if (discount > total) discount = total;
+    const shipping = Math.round(parseFloat(document.getElementById('shippingCharge')?.value || 0) || 0);
+    document.getElementById('itemsSubtotal').textContent      = fmt(total);
+    document.getElementById('discountAmountText').textContent = '- ' + fmt(discount);
+    document.getElementById('shippingChargeText').textContent = fmt(shipping);
+    document.getElementById('orderTotal').textContent = fmt(total - discount + shipping);
     updateSummary();
     refreshShipmentItemOptions();
 }

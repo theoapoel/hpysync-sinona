@@ -186,6 +186,7 @@ class PosController extends Controller
             'payment_method' => 'required|string',
             'paid_amount' => 'required|numeric|min:0',
             'idempotency_key' => 'nullable|string|max:64',
+            'shipping_charge' => 'nullable|numeric|min:0|max:100000000',
         ]);
 
         // Checkout ganda (klik dobel, atau koneksi putus lalu kasir mengulang) tidak
@@ -204,6 +205,19 @@ class PosController extends Controller
                     'invoice_no' => $existing->invoice_no,
                 ]);
             }
+        }
+
+        // Ongkir: rupiah bulat, tidak berlaku untuk Dine In. Ditolak di sini kalau akun
+        // ERP-nya belum diatur — transaksi yang sudah tersimpan & dibayar tidak boleh
+        // baru ketahuan tidak bisa dikirim ke ERP HPY.
+        $shippingCharge = $request->input('order_type', 'dine_in') === 'dine_in'
+            ? 0.0
+            : round((float) $request->input('shipping_charge', 0));
+        if ($shippingCharge > 0 && ErpNextService::posShippingAccount() === '') {
+            return response()->json([
+                'success' => false,
+                'error' => 'Akun Ongkir Kasir belum diatur (menu Sync ERP > pengaturan). Transaksi belum disimpan.',
+            ], 422);
         }
 
         DB::beginTransaction();
@@ -296,7 +310,7 @@ class PosController extends Controller
                 }
             }
 
-            $total      = $subtotal + $taxAmount - $discountAmount - $couponDiscount + $serviceChargeAmount + $pb1Amount;
+            $total      = $subtotal + $taxAmount - $discountAmount - $couponDiscount + $serviceChargeAmount + $pb1Amount + $shippingCharge;
             $paidAmount = $request->paid_amount;
             $change     = $paidAmount - $total;
 
@@ -326,6 +340,7 @@ class PosController extends Controller
                 'service_charge_amount' => $serviceChargeAmount,
                 'pb1_pct'               => $pb1Pct,
                 'pb1_amount'            => $pb1Amount,
+                'shipping_charge'       => $shippingCharge,
                 'erp_sync_status'       => 'pending',
             ]);
 
@@ -338,6 +353,19 @@ class PosController extends Controller
             }
 
             DB::commit();
+
+            // Kartu info ke dapur — harus ada SEBELUM sync, supaya POS Invoice langsung
+            // bertanda "tunggu dapur". Gagal membuat kartu tidak menggagalkan penjualan:
+            // tanpa kartu, POS Invoice diproses otomatis seperti biasa.
+            try {
+                if (\App\Models\StockRequest::kasirAktif()) {
+                    \App\Models\StockRequest::createFromTransaction(
+                        $transaction, (new ErpNextService())->activeBomItemCodes());
+                }
+            } catch (\Throwable $e) {
+                \Illuminate\Support\Facades\Log::error('Kartu dapur kasir gagal dibuat', [
+                    'invoice_no' => $transaction->invoice_no, 'error' => $e->getMessage()]);
+            }
 
             // Auto-sync to ERPNext if configured, reachable, and auto-sync is enabled
             try {

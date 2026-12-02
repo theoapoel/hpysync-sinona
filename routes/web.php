@@ -20,6 +20,7 @@ use App\Http\Controllers\ProductController;
 use App\Http\Controllers\PullingOrderController;
 use App\Http\Controllers\RekapOrderController;
 use App\Http\Controllers\RoleController;
+use App\Http\Controllers\SalesItemReportController;
 use App\Http\Controllers\SettingsController;
 use App\Http\Controllers\SetupController;
 use App\Http\Controllers\SliceController;
@@ -341,6 +342,12 @@ Route::middleware('auth')->group(function () {
     Route::prefix('do-report')->name('do-report.')->middleware('permission:do_report')->group(function () {
         Route::get('/', [DeliveryOrderReportController::class, 'index'])->name('index');
         Route::get('/{deliveryOrder}/check-erp', [DeliveryOrderReportController::class, 'checkErp'])->name('check-erp');
+    });
+
+    // Laporan Penjualan per Item — dari Sales Invoice HPYERP (POS konsolidasi + DO)
+    Route::prefix('sales-item-report')->name('sales-item-report.')->middleware('permission:sales_item_report')->group(function () {
+        Route::get('/', [SalesItemReportController::class, 'index'])->name('index');
+        Route::post('/fetch', [SalesItemReportController::class, 'fetch'])->name('fetch');
     });
 
     // Sync HPY — jalankan (permission:sync), konfigurasi (admin only)

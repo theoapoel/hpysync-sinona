@@ -34,6 +34,16 @@
                     <option value="done"      {{ request('kitchen_status')==='done'      ?'selected':'' }}>Selesai</option>
                 </select>
             </div>
+            <div class="form-group" style="margin-bottom:0;min-width:140px">
+                <label class="form-label" style="font-size:11px">Asal</label>
+                <select name="asal" class="form-control form-select" style="font-size:13px">
+                    <option value="">Manual &amp; DO</option>
+                    <option value="manual" {{ request('asal')==='manual' ?'selected':'' }}>Manual</option>
+                    <option value="do"     {{ request('asal')==='do'     ?'selected':'' }}>Delivery Order</option>
+                    <option value="kasir"  {{ request('asal')==='kasir'  ?'selected':'' }}>Kasir</option>
+                    <option value="semua"  {{ request('asal')==='semua'  ?'selected':'' }}>Semua</option>
+                </select>
+            </div>
             <div class="form-group" style="margin-bottom:0">
                 <label class="form-label" style="font-size:11px">Dari</label>
                 <input type="date" name="date_from" value="{{ request('date_from') }}" class="form-control" style="font-size:13px">
@@ -49,7 +59,7 @@
             <button type="submit" class="btn btn-primary btn-sm">
                 <i class="fas fa-search"></i> Filter
             </button>
-            @if(request()->hasAny(['status','kitchen_status','date_from','date_to','search']))
+            @if(request()->hasAny(['status','kitchen_status','asal','date_from','date_to','search']))
             <a href="{{ route('stock-requests.index') }}" class="btn btn-ghost btn-sm">Reset</a>
             @endif
         </form>
@@ -76,6 +86,9 @@
             <tr>
                 <td>
                     <a href="{{ route('stock-requests.show', $req) }}" class="font-medium text-blue">{{ $req->request_no }}</a>
+                    @if($req->transaction_id)
+                    <div class="text-muted" style="font-size:11px"><i class="fas fa-cash-register"></i> Kasir {{ $req->transaction->invoice_no ?? '' }}</div>
+                    @endif
                     @if($req->delivery_order_id)
                     <div class="text-muted" style="font-size:11px"><i class="fas fa-truck"></i> Auto dari {{ $req->deliveryOrder->order_no ?? 'Delivery Order' }}</div>
                     @endif
@@ -101,7 +114,9 @@
                     @endif
                 </td>
                 <td>
-                    @if($req->erp_material_request)
+                    @if($req->transaction_id)
+                    <span class="text-muted" style="font-size:11px">{{ $req->erp_kitchen_marked_at ? 'Tanda terkirim' : 'Info saja' }}</span>
+                    @elseif($req->erp_material_request)
                     <span class="badge badge-green" style="font-size:11px">{{ $req->erp_material_request }}</span>
                     @elseif($req->erp_sync_status === 'failed')
                     <span class="badge badge-red" style="font-size:11px">Gagal</span>

@@ -562,6 +562,11 @@
             <div class="summary-row" id="pb1Row" style="display:none;color:#E65100">
                 <span id="pb1Label">PB1</span><span id="pb1Display">Rp 0</span>
             </div>
+            <div class="summary-row" id="shippingRow" style="display:none;align-items:center;gap:8px">
+                <span>Ongkir</span>
+                <input type="number" id="shippingCharge" class="disc-input" placeholder="0" min="0" step="1"
+                    style="width:120px;flex:none;margin:0;text-align:right;padding:5px 8px;border:2px solid var(--border);border-radius:8px" oninput="recalculate()">
+            </div>
             <div class="summary-row total"><span>TOTAL</span><span id="totalDisplay">Rp 0</span></div>
         </div>
 
@@ -984,6 +989,7 @@ function clearCart() {
     cart = [];
     document.getElementById('discountAmt').value = '';
     document.getElementById('discountPct').value = '';
+    document.getElementById('shippingCharge').value = '';
     removeCoupon();
     renderCart();
 }
@@ -1000,6 +1006,7 @@ function renderCart() {
     if (qtyEl) qtyEl.textContent = totalItems;
 
     if (cart.length === 0) {
+        document.getElementById('shippingCharge').value = '';   // jangan terbawa ke transaksi berikutnya
         empty.style.display = 'flex';
         table.style.display  = 'none';
         tbody.innerHTML = '';
@@ -1218,6 +1225,12 @@ function showCouponMsg(msg, type) {
     el.style.display = '';
 }
 
+// Ongkir dalam rupiah bulat; tidak berlaku untuk Dine In (server memberlakukan hal sama).
+function currentShipping() {
+    if (selectedOrderType === 'dine_in') return 0;
+    return Math.max(0, Math.round(parseFloat(document.getElementById('shippingCharge').value) || 0));
+}
+
 function recalculate() {
     const subtotal = cartNetSubtotal();
     const tax      = cart.reduce((s, i) => s + (Math.max(0, (i.price*i.qty)-(i.discount||0)) * (i.tax/100)), 0);
@@ -1246,7 +1259,8 @@ function recalculate() {
         if (dineInCharges.pb1_enabled && dineInCharges.pb1_pct > 0)
             pb1Amt = Math.round((base + scAmt) * dineInCharges.pb1_pct / 100);
     }
-    const total = base + tax + scAmt + pb1Amt;
+    document.getElementById('shippingRow').style.display = selectedOrderType === 'dine_in' ? 'none' : '';
+    const total = base + tax + scAmt + pb1Amt + currentShipping();
 
     document.getElementById('subtotalDisplay').textContent  = 'Rp ' + fmt(subtotal);
     document.getElementById('discountDisplay').textContent  = '− Rp ' + fmt(discAmt);
@@ -1439,6 +1453,7 @@ async function processCheckout() {
         paid_amount: paid,
         discount_amount: discAmt,
         discount_percent: discPct,
+        shipping_charge: currentShipping(),
         coupon_code: appliedCoupon?.code || null,
         pos_class: defaultPosClass || null,
         order_type: selectedOrderType,
@@ -1510,6 +1525,7 @@ function showReceipt(tx) {
         ${parseFloat(tx.tax_amount) > 0 ? `<div class="receipt-row"><span>Pajak</span><span>Rp ${fmt(tx.tax_amount)}</span></div>` : ''}
         ${parseFloat(tx.service_charge_amount||0) > 0 ? `<div class="receipt-row" style="color:#E65100"><span>Service Charge (${tx.service_charge_pct}%)</span><span>Rp ${fmt(tx.service_charge_amount)}</span></div>` : ''}
         ${parseFloat(tx.pb1_amount||0) > 0 ? `<div class="receipt-row" style="color:#E65100"><span>PB1 (${tx.pb1_pct}%)</span><span>Rp ${fmt(tx.pb1_amount)}</span></div>` : ''}
+        ${parseFloat(tx.shipping_charge||0) > 0 ? `<div class="receipt-row"><span>Ongkir</span><span>Rp ${fmt(tx.shipping_charge)}</span></div>` : ''}
         <hr class="receipt-divider">
         <div class="receipt-row receipt-total"><span>TOTAL</span><span>Rp ${fmt(tx.total)}</span></div>
         <div class="receipt-row"><span>Bayar (${tx.payment_method.toUpperCase()})</span><span>Rp ${fmt(tx.paid_amount)}</span></div>
@@ -1532,6 +1548,7 @@ function closeReceiptAndReset() {
     document.getElementById('paidAmount').value = '';
     document.getElementById('discountAmt').value = '';
     document.getElementById('discountPct').value = '';
+    document.getElementById('shippingCharge').value = '';
     selectedDeliveryPlatform = null;
     document.querySelectorAll('.platform-btn').forEach(b => b.classList.remove('active'));
 }

@@ -13,8 +13,17 @@ class StockRequestController extends Controller
 {
     public function index(Request $request)
     {
-        $query = StockRequest::with('requester', 'deliveryOrder')
+        $query = StockRequest::with('requester', 'deliveryOrder', 'transaction')
             ->orderByDesc('id');
+
+        // Asal: kosong = semua kecuali kartu kasir (puluhan per hari).
+        match ($request->input('asal')) {
+            'kasir' => $query->whereNotNull('transaction_id'),
+            'do' => $query->whereNotNull('delivery_order_id'),
+            'manual' => $query->whereNull('transaction_id')->whereNull('delivery_order_id'),
+            'semua' => null,
+            default => $query->whereNull('transaction_id'),
+        };
 
         if ($request->status) {
             $query->where('status', $request->status);
@@ -126,6 +135,11 @@ class StockRequestController extends Controller
         if ($stockRequest->status === 'cancelled') {
             return back()->with('error', 'Sudah dibatalkan.');
         }
+        // Kartu kasir mengikuti transaksinya; kalau dibatalkan sendiri, POS Invoice-nya
+        // menunggu dapur selamanya.
+        if ($stockRequest->isKasir()) {
+            return back()->with('error', 'Kartu kasir ikut batal kalau transaksinya dibatalkan.');
+        }
         // Sudah "Selesai" berarti Material Request-nya sudah disahkan dan stoknya
         // sudah/akan terbentuk di ERP HPY — membatalkan di sini tidak menariknya lagi.
         if ($stockRequest->kitchen_status === 'done') {
@@ -158,6 +172,9 @@ class StockRequestController extends Controller
 
     public function syncErp(StockRequest $stockRequest)
     {
+        if ($stockRequest->isKasir()) {
+            return response()->json((new ErpNextService())->markKasirKitchenDone($stockRequest));
+        }
         if ($stockRequest->erp_sync_status === 'synced') {
             return response()->json(['success' => false, 'error' => 'Sudah pernah disync.']);
         }
@@ -184,6 +201,13 @@ class StockRequestController extends Controller
         $request->validate([
             'kitchen_status' => 'required|in:requested,preparing,done',
         ]);
+
+        // Kartu kasir hanya info: tidak pernah membuat Material Request.
+        if ($stockRequest->isKasir()) {
+            $result = $stockRequest->updateKasirKitchenStatus($request->kitchen_status);
+
+            return response()->json($result, $result['success'] ? 200 : 422);
+        }
 
         $newStatus = $request->kitchen_status;
         $data = ['kitchen_status' => $newStatus];

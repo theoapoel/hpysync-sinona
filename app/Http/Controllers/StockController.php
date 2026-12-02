@@ -80,7 +80,7 @@ class StockController extends Controller
         foreach ($activeWarehouses as $warehouse) {
             $whLabel = $warehouse->warehouse_name ?: $warehouse->name;
 
-            $result = $this->erp->pullStockFromBin($warehouse->name);
+            $result = $this->erp->pullStockFromBin($warehouse->name, false);
 
             if (!$result['success']) {
                 $log[] = [

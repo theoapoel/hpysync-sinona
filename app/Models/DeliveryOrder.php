@@ -17,7 +17,7 @@ class DeliveryOrder extends Model
         'kitchen_status', 'kitchen_started_at', 'kitchen_ready_at', 'kitchen_scheduled_at', 'kitchen_confirmed_at',
         'erp_sales_order', 'erp_sales_invoice', 'erp_si_sync_error', 'erp_sync_status', 'erp_sync_error',
         'erp_material_request', 'erp_mr_sync_error',
-        'subtotal', 'total', 'created_by',
+        'subtotal', 'discount_percent', 'discount_amount', 'shipping_charge', 'total', 'created_by',
     ];
 
     protected $casts = [
@@ -29,6 +29,9 @@ class DeliveryOrder extends Model
         'kitchen_scheduled_at'  => 'datetime',
         'kitchen_confirmed_at'  => 'datetime',
         'subtotal'           => 'decimal:2',
+        'discount_percent'   => 'decimal:2',
+        'discount_amount'    => 'decimal:2',
+        'shipping_charge'    => 'decimal:2',
         'total'              => 'decimal:2',
     ];
 
@@ -99,10 +102,21 @@ class DeliveryOrder extends Model
         return $prefix . str_pad($seq, 4, '0', STR_PAD_LEFT);
     }
 
+    /**
+     * total = subtotal barang - diskon + ongkir.
+     * Rumus yang sama dipakai ERP HPY (diskon atas Net Total, ongkir sebagai
+     * baris biaya "Actual"), jadi angka ini harus sama dengan grand_total di sana.
+     */
     public function recalculateTotal(): void
     {
-        $subtotal = $this->items()->sum('subtotal');
-        $this->update(['subtotal' => $subtotal, 'total' => $subtotal]);
+        $subtotal = (float) $this->items()->sum('subtotal');
+        $discount = min((float) $this->discount_amount, $subtotal);
+        $shipping = (float) $this->shipping_charge;
+        $this->update([
+            'subtotal'        => $subtotal,
+            'discount_amount' => $discount,
+            'total'           => $subtotal - $discount + $shipping,
+        ]);
     }
 
     public function canEdit(): bool

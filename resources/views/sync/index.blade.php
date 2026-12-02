@@ -271,6 +271,59 @@
                 </div>
             </div>
 
+            {{-- Ongkir Delivery Order --}}
+            <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface2)">
+                <div style="font-size:12px;font-weight:800;color:var(--text2);margin-bottom:8px;display:flex;align-items:center;gap:5px">
+                    <span style="width:8px;height:8px;border-radius:50%;background:#34A853;display:inline-block"></span>
+                    Ongkir — Delivery Order
+                </div>
+                <div class="form-group" style="margin:0">
+                    <label class="form-label">Akun Ongkir (Account Head)</label>
+                    <input type="text" name="do_shipping_erp_account" form="settingsForm" class="form-control"
+                        value="{{ $settings['do_shipping_erp_account'] ?? '' }}"
+                        placeholder="Contoh: 2131.002 - Ongkir yang akan Dibayar - SNA">
+                    <div style="font-size:11px;color:var(--text3);margin-top:4px">
+                        Ongkir Delivery Order dikirim ke Sales Order dan Sales Invoice sebagai baris biaya (Actual) ke akun ini.
+                        Wajib diisi bila ada order ber-ongkir.
+                    </div>
+                </div>
+            </div>
+
+            {{-- Diskon Delivery Order --}}
+            <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface2)">
+                <div style="font-size:12px;font-weight:800;color:var(--text2);margin-bottom:8px;display:flex;align-items:center;gap:5px">
+                    <span style="width:8px;height:8px;border-radius:50%;background:#34A853;display:inline-block"></span>
+                    Diskon — Delivery Order
+                </div>
+                <div class="form-group" style="margin:0">
+                    <label class="form-label">Akun Diskon (Additional Discount Account)</label>
+                    <input type="text" name="do_discount_erp_account" form="settingsForm" class="form-control"
+                        value="{{ $settings['do_discount_erp_account'] ?? '' }}"
+                        placeholder="Contoh: 5110.014 - Biaya Diskon Penjualan - SNA">
+                    <div style="font-size:11px;color:var(--text3);margin-top:4px">
+                        Diskon Delivery Order dibukukan di Sales Invoice ke akun ini (penjualan tetap tercatat kotor).
+                        Kosong = diskon memotong akun penjualan. Butuh "Enable Discount Accounting" aktif di Accounts Settings ERP HPY.
+                    </div>
+                </div>
+            </div>
+
+            {{-- Ongkir Kasir --}}
+            <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface2)">
+                <div style="font-size:12px;font-weight:800;color:var(--text2);margin-bottom:8px;display:flex;align-items:center;gap:5px">
+                    <span style="width:8px;height:8px;border-radius:50%;background:#34A853;display:inline-block"></span>
+                    Ongkir — Kasir (POS Invoice)
+                </div>
+                <div class="form-group" style="margin:0">
+                    <label class="form-label">Akun Ongkir (Account Head)</label>
+                    <input type="text" name="pos_shipping_erp_account" form="settingsForm" class="form-control"
+                        value="{{ $settings['pos_shipping_erp_account'] ?? '' }}"
+                        placeholder="Kosong = sama dengan akun ongkir Delivery Order">
+                    <div style="font-size:11px;color:var(--text3);margin-top:4px">
+                        Ongkir transaksi kasir dikirim ke POS Invoice sebagai baris biaya (Actual) ke akun ini.
+                    </div>
+                </div>
+            </div>
+
             {{-- PB1 --}}
             <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface2)">
                 <div style="font-size:12px;font-weight:800;color:var(--text2);margin-bottom:8px;display:flex;align-items:center;gap:5px">

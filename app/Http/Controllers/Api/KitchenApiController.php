@@ -18,7 +18,12 @@ class KitchenApiController extends Controller
     {
         $this->activateScheduledOrders();
 
-        $orders = DeliveryOrder::with(['customer:id,name', 'items:id,delivery_order_id,product_name,product_sku,qty'])
+        $orders = DeliveryOrder::with([
+            'customer:id,name,phone',
+            'creator:id,name',
+            'shipments:id,delivery_order_id,sequence,recipient_phone,shipping_address',
+            'items:id,delivery_order_id,product_name,product_sku,qty',
+        ])
             ->whereIn('kitchen_status', ['pending', 'preparing', 'ready'])
             ->whereIn('status', ['confirmed', 'delivering', 'completed'])
             ->orderBy('delivery_date')
@@ -29,6 +34,8 @@ class KitchenApiController extends Controller
                 'type' => 'delivery',
                 'doc_no' => $o->order_no,
                 'party' => $o->customer?->name ?? '-',
+                'created_by' => $o->creator?->name,
+                'destinations' => $this->tujuanKirim($o),
                 'delivery_date' => $o->delivery_date?->format('Y-m-d'),
                 'kitchen_status' => $o->kitchen_status,
                 'kitchen_started_at' => $o->kitchen_started_at?->toIso8601String(),
@@ -44,15 +51,25 @@ class KitchenApiController extends Controller
 
         $stockRequests = StockRequest::with(['requester:id,name', 'items:id,stock_request_id,item_name,item_code,qty,uom,notes'])
             ->whereIn('kitchen_status', ['requested', 'preparing', 'done'])
-            ->where('status', 'submitted')
+            ->untukDapur()
+            ->where(fn ($q) => $this->hanyaHariIni($q))
             ->orderBy('needed_date')
             ->orderBy('created_at')
-            ->get()
+            ->get();
+
+        // Khusus Antrian: tanggal + jam butuh terlama di atas. Diproses & Selesai tidak berubah.
+        [$antrian, $lainnya] = $stockRequests->partition(fn ($sr) => $sr->kitchen_status === 'requested');
+
+        $stockRequests = $antrian->sortBy(fn ($sr) => $sr->urutanAntrian())
+            ->concat($lainnya)
+            ->values()
             ->map(fn ($sr) => [
                 'id' => $sr->id,
                 'type' => 'fg_request',
+                'source' => $sr->isKasir() ? 'kasir' : ($sr->delivery_order_id ? 'delivery_order' : 'manual'),
                 'doc_no' => $sr->request_no,
                 'party' => $sr->requester?->name ?? '-',
+                'created_by' => $sr->requester?->name,
                 'needed_date' => $sr->needed_date?->format('Y-m-d'),
                 'needed_time' => $sr->needed_time,
                 'kitchen_status' => $sr->kitchen_status,
@@ -88,7 +105,8 @@ class KitchenApiController extends Controller
             ->pluck('cnt', 'kitchen_status');
 
         $srCounts = StockRequest::whereIn('kitchen_status', ['requested', 'preparing', 'done'])
-            ->where('status', 'submitted')
+            ->untukDapur()
+            ->where(fn ($q) => $this->hanyaHariIni($q))
             ->selectRaw('kitchen_status, count(*) as total')
             ->groupBy('kitchen_status')
             ->pluck('total', 'kitchen_status');
@@ -132,6 +150,13 @@ class KitchenApiController extends Controller
             'kitchen_status' => 'required|in:requested,preparing,done',
         ]);
 
+        // Kartu kasir hanya info: tidak pernah membuat Material Request.
+        if ($stockRequest->isKasir()) {
+            $result = $stockRequest->updateKasirKitchenStatus($request->kitchen_status);
+
+            return response()->json($result, $result['success'] ? 200 : 422);
+        }
+
         $newStatus = $request->kitchen_status;
         $data = ['kitchen_status' => $newStatus];
 
@@ -164,6 +189,49 @@ class KitchenApiController extends Controller
         }
 
         return response()->json(['success' => true, 'kitchen_status' => $newStatus]);
+    }
+
+    /**
+     * Tablet dapur hanya menampilkan permintaan hari ini:
+     * - belum selesai: tanggal butuh hari ini atau sudah lewat (yang terlewat tidak
+     *   boleh hilang dari layar, kalau hilang tidak bisa ditekan Selesai);
+     * - selesai: hanya yang diselesaikan hari ini.
+     */
+    private function hanyaHariIni($query): void
+    {
+        $query->where(fn ($q) => $q->where('kitchen_status', '!=', 'done')
+            ->where(fn ($w) => $w->whereNull('needed_date')
+                ->orWhereDate('needed_date', '<=', today())))
+            ->orWhere(fn ($q) => $q->where('kitchen_status', 'done')
+                ->where('kitchen_done_at', '>=', today()));
+    }
+
+    /**
+     * Tujuan kirim DO untuk tiket dapur: satu elemen per pengiriman (urut sequence),
+     * telepon penerima jatuh ke telepon customer. Kosong dan duplikat dibuang.
+     * DO tanpa pengiriman memakai alamat tagih + telepon customer.
+     */
+    private function tujuanKirim(DeliveryOrder $order): array
+    {
+        $rapikan = function ($nilai): ?string {
+            $teks = trim(preg_replace('/\s+/u', ' ', (string) $nilai) ?? '');
+
+            return $teks === '' ? null : $teks;
+        };
+        $teleponCustomer = $rapikan($order->customer?->phone);
+
+        $baris = $order->shipments->isEmpty()
+            ? [['address' => $rapikan($order->billing_address), 'phone' => $teleponCustomer]]
+            : $order->shipments->map(fn ($s) => [
+                'address' => $rapikan($s->shipping_address),
+                'phone' => $rapikan($s->recipient_phone) ?? $teleponCustomer,
+            ])->all();
+
+        return collect($baris)
+            ->reject(fn ($t) => $t['address'] === null && $t['phone'] === null)
+            ->unique(fn ($t) => json_encode([$t['address'], $t['phone']]))
+            ->values()
+            ->all();
     }
 
     private function activateScheduledOrders(): int

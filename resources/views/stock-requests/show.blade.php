@@ -23,7 +23,7 @@
                 <i class="fas fa-times"></i> Batalkan
             </button>
         </form>
-        @elseif($req->status === 'submitted' && $req->erp_sync_status !== 'synced')
+        @elseif($req->status === 'submitted' && $req->erp_sync_status !== 'synced' && (! $req->isKasir() || $req->kitchen_status === 'done'))
         <button onclick="syncErp()" class="btn btn-outline">
             <i class="fas fa-sync-alt"></i> Sync ERP
         </button>
@@ -31,7 +31,7 @@
         {{-- Permintaan yang sudah diajukan masih bisa dibatalkan selama dapur belum
              menekan "Selesai" (mis. permintaan otomatis dari DO yang barangnya
              ternyata sudah ada). --}}
-        @if($req->status === 'submitted' && $req->kitchen_status !== 'done')
+        @if($req->status === 'submitted' && $req->kitchen_status !== 'done' && ! $req->isKasir())
         <form method="POST" action="{{ route('stock-requests.cancel', $req) }}" onsubmit="return confirm('Batalkan permintaan ini? Produksinya tidak akan dicatat.')">
             @csrf
             <button type="submit" class="btn btn-ghost" style="color:var(--red)">
@@ -84,6 +84,21 @@
                     </div>
                     @endif
                 </div>
+                @if($req->isKasir())
+                <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+                    <div class="text-muted" style="font-size:12px;margin-bottom:2px">Asal</div>
+                    <div>
+                        <i class="fas fa-cash-register text-blue"></i> Transaksi kasir
+                        @if($req->transaction)
+                        <a href="{{ route('transactions.show', $req->transaction) }}" class="font-medium text-blue">{{ $req->transaction->invoice_no }}</a>
+                        @if($req->transaction->erp_pos_invoice) &middot; {{ $req->transaction->erp_pos_invoice }} @endif
+                        @endif
+                    </div>
+                    <div class="text-muted" style="font-size:12px;margin-top:4px">
+                        Kartu info, tanpa Material Request. Setelah dapur menekan Selesai, ERP HPY memproduksi lalu mengonsolidasi POS Invoice-nya.
+                    </div>
+                </div>
+                @endif
                 @if($req->delivery_order_id)
                 <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
                     <div class="text-muted" style="font-size:12px;margin-bottom:2px">Asal</div>
@@ -149,7 +164,17 @@
         <div class="card" style="margin-bottom:16px">
             <div class="card-header"><div class="card-title"><i class="fab fa-github"></i> Status ERP</div></div>
             <div class="card-body">
-                @if($req->erp_material_request)
+                @if($req->isKasir())
+                <div class="alert {{ $req->erp_kitchen_marked_at ? 'alert-success' : '' }}" style="margin-bottom:0">
+                    @if($req->erp_kitchen_marked_at)
+                    <i class="fas fa-check-circle"></i> Tanda selesai dapur terkirim {{ $req->erp_kitchen_marked_at->isoFormat('D MMM Y, HH:mm') }}
+                    @elseif($req->kitchen_status === 'done')
+                    <i class="fas fa-clock"></i> Tanda selesai belum terkirim (dicoba ulang otomatis). {{ $req->erp_sync_error }}
+                    @else
+                    <i class="fas fa-clock"></i> Menunggu dapur menekan Selesai.
+                    @endif
+                </div>
+                @elseif($req->erp_material_request)
                 <div class="alert alert-success" style="margin-bottom:0">
                     <i class="fas fa-check-circle"></i>
                     Material Request: <strong>{{ $req->erp_material_request }}</strong>
@@ -178,12 +203,16 @@
         <div class="card">
             <div class="card-header"><div class="card-title"><i class="fas fa-utensils text-blue"></i> Update Dapur</div></div>
             <div class="card-body" style="display:flex;flex-direction:column;gap:8px">
-                @if($req->kitchen_status === 'requested')
+                @if($req->isKasir())
+                <button onclick="updateKitchen('done')" class="btn btn-success" style="border-radius:8px">
+                    <i class="fas fa-check"></i> Selesai
+                </button>
+                @elseif($req->kitchen_status === 'requested')
                 <button onclick="updateKitchen('preparing')" class="btn btn-primary" style="border-radius:8px">
                     <i class="fas fa-fire"></i> Mulai Persiapan
                 </button>
                 @endif
-                @if($req->kitchen_status === 'preparing')
+                @if($req->kitchen_status === 'preparing' && ! $req->isKasir())
                 <button onclick="updateKitchen('done')" class="btn btn-success" style="border-radius:8px">
                     <i class="fas fa-check"></i> Selesai Dipersiapkan
                 </button>

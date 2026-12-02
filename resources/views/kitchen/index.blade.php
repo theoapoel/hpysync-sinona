@@ -105,6 +105,12 @@
     <div>
         <div class="page-title"><i class="fas fa-utensils text-blue"></i> Kitchen Monitor</div>
         <div class="page-subtitle" id="lastRefresh">Terakhir refresh: —</div>
+        @php $kasirBelum = $srRequested->whereNotNull('transaction_id')->count() + $srPreparing->whereNotNull('transaction_id')->count(); @endphp
+        @if($kasirBelum > 0)
+        <div style="margin-top:4px;font-size:12px;font-weight:700;color:#C62828">
+            <i class="fas fa-cash-register"></i> {{ $kasirBelum }} kartu kasir belum Selesai &mdash; selesaikan sebelum stok opname
+        </div>
+        @endif
     </div>
     <div style="display:flex;gap:8px;align-items:center">
         <span id="soundBtn" onclick="toggleSound()" class="btn btn-ghost btn-sm" title="Notifikasi suara">

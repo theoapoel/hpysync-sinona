@@ -92,6 +92,9 @@
     @if($transaction->pb1_amount > 0)
         <div class="row"><span>PB1 ({{ $transaction->pb1_pct }}%)</span><span>Rp {{ number_format($transaction->pb1_amount,0,',','.') }}</span></div>
     @endif
+    @if($transaction->shipping_charge > 0)
+        <div class="row"><span>Ongkir</span><span>Rp {{ number_format($transaction->shipping_charge,0,',','.') }}</span></div>
+    @endif
 
     <hr class="divider">
 

@@ -97,6 +97,26 @@
                     @endforeach
                     </tbody>
                     <tfoot>
+                    @if((float) $order->discount_amount > 0 || (float) $order->shipping_charge > 0)
+                    <tr>
+                        <td colspan="4" style="text-align:right;padding:8px 16px" class="text-muted">Subtotal Barang</td>
+                        <td style="text-align:right;padding:8px 16px" class="money">Rp {{ number_format($order->subtotal, 0, ',', '.') }}</td>
+                    </tr>
+                    @if((float) $order->discount_amount > 0)
+                    <tr>
+                        <td colspan="4" style="text-align:right;padding:8px 16px" class="text-muted">
+                            Diskon{{ $order->discount_percent ? ' ('.rtrim(rtrim(number_format($order->discount_percent, 2, ',', '.'), '0'), ',').'%)' : '' }}
+                        </td>
+                        <td style="text-align:right;padding:8px 16px;color:var(--red)" class="money">- Rp {{ number_format($order->discount_amount, 0, ',', '.') }}</td>
+                    </tr>
+                    @endif
+                    @if((float) $order->shipping_charge > 0)
+                    <tr>
+                        <td colspan="4" style="text-align:right;padding:8px 16px" class="text-muted">Ongkir</td>
+                        <td style="text-align:right;padding:8px 16px" class="money">Rp {{ number_format($order->shipping_charge, 0, ',', '.') }}</td>
+                    </tr>
+                    @endif
+                    @endif
                     <tr style="background:var(--surface2)">
                         <td colspan="4" style="text-align:right;font-weight:700;padding:12px 16px">Total Order</td>
                         <td style="text-align:right;font-weight:700;font-size:15px;padding:12px 16px" class="money">
@@ -353,6 +373,10 @@
                             </div>
                             <div class="text-muted" style="font-size:12px;margin-top:2px">
                                 {{ $pmt->payment_date->isoFormat('D MMM Y') }}
+                                @if($pmt->created_at)
+                                    @php $pmtBeda = $pmt->payment_date->toDateString() !== $pmt->created_at->toDateString(); @endphp
+                                    &bull; <span @if($pmtBeda) style="color:#EA8600;font-weight:600" title="Diinput pada tanggal yang berbeda dari tanggal bayar" @endif>Diinput {{ $pmt->created_at->isoFormat('D MMM Y HH:mm') }}</span>
+                                @endif
                                 @if($pmt->reference_no)
                                     &bull; Ref: {{ $pmt->reference_no }}
                                 @endif
@@ -543,7 +567,7 @@
                     <span style="font-weight:500;color:var(--text2)">{{ $order->creator?->name ?? '—' }}</span>
                 </div>
                 <div style="display:flex;justify-content:space-between">
-                    <span>Tanggal buat</span>
+                    <span>Tanggal input</span>
                     <span style="font-weight:500;color:var(--text2)">{{ $order->created_at->isoFormat('D MMM Y HH:mm') }}</span>
                 </div>
             </div>

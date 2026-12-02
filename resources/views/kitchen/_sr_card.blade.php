@@ -8,8 +8,11 @@
     <div class="order-card-head">
         <div>
             <div class="order-no" style="color:{{ $colColor }}">
-                <i class="fas fa-clipboard-check" style="font-size:12px"></i>
+                <i class="fas {{ $sr->isKasir() ? 'fa-cash-register' : 'fa-clipboard-check' }}" style="font-size:12px"></i>
                 {{ $sr->request_no }}
+                @if($sr->isKasir())
+                <span style="background:#6A1B9A;color:#fff;font-size:10px;padding:1px 6px;border-radius:99px;margin-left:4px">KASIR</span>
+                @endif
             </div>
             <div class="order-date">
                 <i class="fas fa-calendar-alt"></i>
@@ -37,14 +40,28 @@
     </div>
     @endif
 
+    @if($sr->isKasir() && $col === 'done' && ! $sr->erp_kitchen_marked_at)
+    <div style="padding:6px 14px;font-size:11px;color:#C62828;border-bottom:1px solid #f0f0f0">
+        <i class="fas fa-exclamation-triangle"></i> Menunggu terkirim ke ERP HPY
+    </div>
+    @endif
+
     <div class="order-card-actions">
         @if($col === 'requested')
         <button class="btn btn-kitchen-start btn-sm" style="flex:1"
             data-url="{{ route('stock-requests.kitchen-status', $sr) }}"
             data-status="preparing"
             onclick="updateSrStatus(this)">
-            <i class="fas fa-fire"></i> Mulai Persiapan
+            <i class="fas fa-fire"></i> {{ $sr->isKasir() ? 'Mulai' : 'Mulai Persiapan' }}
         </button>
+        @if($sr->isKasir())
+        <button class="btn btn-kitchen-done btn-sm" style="flex:1"
+            data-url="{{ route('stock-requests.kitchen-status', $sr) }}"
+            data-status="done"
+            onclick="updateSrStatus(this)">
+            <i class="fas fa-check"></i> Selesai
+        </button>
+        @endif
         @elseif($col === 'preparing')
         <button class="btn btn-kitchen-done btn-sm" style="flex:1"
             data-url="{{ route('stock-requests.kitchen-status', $sr) }}"

@@ -19,6 +19,7 @@ class Transaction extends Model
         'order_type', 'delivery_platform', 'table_number',
         'service_charge_pct', 'service_charge_amount',
         'pb1_pct', 'pb1_amount',
+        'shipping_charge',
         'idempotency_key',
         'erp_pos_invoice', 'erp_synced_at',
         'erp_sync_status', 'erp_sync_error',
@@ -38,6 +39,7 @@ class Transaction extends Model
         'service_charge_amount' => 'decimal:2',
         'pb1_pct'               => 'decimal:2',
         'pb1_amount'            => 'decimal:2',
+        'shipping_charge'       => 'decimal:2',
     ];
 
     public function items(): HasMany

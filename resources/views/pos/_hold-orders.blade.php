@@ -98,6 +98,7 @@
             tableNumber: tableEl ? tableEl.value.trim() : '',
             discountAmt: document.getElementById('discountAmt') ? document.getElementById('discountAmt').value : '',
             discountPct: document.getElementById('discountPct') ? document.getElementById('discountPct').value : '',
+            shippingCharge: document.getElementById('shippingCharge') ? document.getElementById('shippingCharge').value : '',
             coupon: (typeof appliedCoupon !== 'undefined') ? appliedCoupon : null,
         };
 
@@ -156,6 +157,7 @@
         // Discounts
         if (document.getElementById('discountAmt')) document.getElementById('discountAmt').value = h.discountAmt || '';
         if (document.getElementById('discountPct')) document.getElementById('discountPct').value = h.discountPct || '';
+        if (document.getElementById('shippingCharge')) document.getElementById('shippingCharge').value = h.shippingCharge || '';
 
         // Coupon
         if (typeof removeCoupon === 'function') removeCoupon();

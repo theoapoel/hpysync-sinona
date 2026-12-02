@@ -123,6 +123,11 @@ class TransactionController extends Controller {
         }
         $transaction->update(['status'=>'cancelled']);
 
+        // Kartu dapur yang belum Selesai ikut batal.
+        \App\Models\StockRequest::where('transaction_id', $transaction->id)
+            ->where('kitchen_status', '!=', 'done')
+            ->update(['status' => 'cancelled', 'kitchen_status' => null]);
+
         // Pembatalan ini hanya berlaku di sini. Invoice yang sudah tersinkron tetap
         // hidup di ERP HPY dan masih terhitung sebagai penjualan sampai dibatalkan
         // manual di sana — user harus diberi tahu, bukan dibiarkan mengira selesai.

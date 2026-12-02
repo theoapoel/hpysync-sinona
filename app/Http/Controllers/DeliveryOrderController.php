@@ -57,6 +57,9 @@ class DeliveryOrderController extends Controller
             'billing_address'                => 'nullable|string|max:500',
             'notes'                          => 'nullable|string|max:1000',
             'bill_as_receivable'             => 'nullable|boolean',
+            'discount_type'                  => 'nullable|in:amount,percent',
+            'discount_value'                 => 'nullable|numeric|min:0',
+            'shipping_charge'                => 'nullable|numeric|min:0',
             'items'                          => 'required|array|min:1',
             'items.*.product_name'           => 'required|string',
             'items.*.qty'                    => 'required|numeric|min:0.01',
@@ -124,7 +127,28 @@ class DeliveryOrderController extends Controller
         })->values();
         $priceByName = $orderItems->pluck('price', 'product_name');
 
-        DB::transaction(function () use ($request, $orderItems, $priceByName, $billAsReceivable) {
+        // Diskon & ongkir per order. Keduanya dibulatkan ke rupiah utuh: nominal
+        // inilah yang dikirim ke ERP HPY, sehingga total di sini dan grand_total
+        // di sana tidak bisa selisih karena pembulatan persen.
+        $itemsSubtotal = (float) $orderItems->sum(fn ($row) => (float) $row['price'] * (float) $row['qty']);
+        $discountType = $request->input('discount_type', 'amount');
+        $discountValue = (float) $request->input('discount_value', 0);
+        $discountPercent = null;
+        if ($discountType === 'percent') {
+            if ($discountValue > 100) {
+                return back()->withInput()->withErrors(['discount_value' => 'Diskon persen tidak boleh lebih dari 100%.']);
+            }
+            $discountPercent = $discountValue > 0 ? $discountValue : null;
+            $discountAmount = round($itemsSubtotal * $discountValue / 100);
+        } else {
+            $discountAmount = round($discountValue);
+        }
+        if ($discountAmount > $itemsSubtotal) {
+            return back()->withInput()->withErrors(['discount_value' => 'Diskon tidak boleh melebihi total barang.']);
+        }
+        $shippingCharge = round((float) $request->input('shipping_charge', 0));
+
+        DB::transaction(function () use ($request, $orderItems, $priceByName, $billAsReceivable, $discountPercent, $discountAmount, $shippingCharge) {
             // Set delivery_date on the order to the earliest shipment date (date only) for backward compat
             $earliestDeliveryDate = collect($request->shipments)
                 ->pluck('delivery_date')
@@ -153,6 +177,9 @@ class DeliveryOrderController extends Controller
                 'kitchen_scheduled_at' => $earliestDeliveryDatetime,
                 'notes'                => $request->notes,
                 'bill_as_receivable'   => $billAsReceivable,
+                'discount_percent'     => $discountPercent,
+                'discount_amount'      => $discountAmount,
+                'shipping_charge'      => $shippingCharge,
                 'status'               => 'draft',
                 'created_by'           => auth()->id(),
             ]);

@@ -127,6 +127,12 @@
                     <span>Rp {{ number_format($transaction->pb1_amount, 0, ',', '.') }}</span>
                 </div>
                 @endif
+                @if($transaction->shipping_charge > 0)
+                <div style="display:flex;justify-content:space-between;margin-bottom:6px;font-size:14px">
+                    <span>Ongkir</span>
+                    <span>Rp {{ number_format($transaction->shipping_charge, 0, ',', '.') }}</span>
+                </div>
+                @endif
                 <div style="display:flex;justify-content:space-between;font-family:'Google Sans',sans-serif;font-size:20px;font-weight:700;border-top:2px solid rgba(66,133,244,.2);padding-top:10px;margin-top:6px">
                     <span>TOTAL</span>
                     <span style="color:var(--blue)">Rp {{ number_format($transaction->total, 0, ',', '.') }}</span>

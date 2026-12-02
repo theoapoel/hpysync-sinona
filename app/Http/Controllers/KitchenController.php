@@ -17,24 +17,31 @@ class KitchenController extends Controller
         $orders = DeliveryOrder::with(['customer', 'items'])
             ->whereIn('kitchen_status', ['pending', 'preparing', 'ready'])
             ->whereIn('status', ['confirmed', 'delivering', 'completed'])
-            ->orderBy('delivery_date')
-            ->orderBy('created_at')
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->get()
             ->groupBy('kitchen_status');
 
-        $pending   = $orders->get('pending',   collect());
+        // Khusus Antrian: yang terlama di atas (kolom lain tetap terbaru di atas)
+        $pending   = $orders->get('pending',   collect())
+            ->sortBy(fn ($o) => [$o->delivery_date?->format('Y-m-d') ?? '', $o->created_at?->format('Y-m-d H:i:s') ?? '', $o->id])
+            ->values();
         $preparing = $orders->get('preparing', collect());
         $ready     = $orders->get('ready',     collect());
 
-        $stockRequests = StockRequest::with(['requester', 'items'])
+        $stockRequests = StockRequest::with(['requester', 'items', 'transaction'])
             ->whereIn('kitchen_status', ['requested', 'preparing', 'done'])
-            ->where('status', 'submitted')
-            ->orderBy('needed_date')
-            ->orderBy('created_at')
+            ->untukDapur()
+            // Kolom Siap hanya yang selesai hari ini dan kemarin; Antrian & Diproses selalu tampil semua
+            ->where(fn ($q) => $q->where('kitchen_status', '!=', 'done')
+                ->orWhere('kitchen_done_at', '>=', today()->subDay()))
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->get()
             ->groupBy('kitchen_status');
 
-        $srRequested = $stockRequests->get('requested', collect());
+        $srRequested = $stockRequests->get('requested', collect())
+            ->sortBy(fn ($sr) => $sr->urutanAntrian())->values();
         $srPreparing = $stockRequests->get('preparing', collect());
         $srDone      = $stockRequests->get('done',      collect());
 

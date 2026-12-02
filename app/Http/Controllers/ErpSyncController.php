@@ -53,7 +53,10 @@ class ErpSyncController extends Controller
             'service_charge_erp_account'    => Setting::get('service_charge_erp_account', ''),
             'pb1_erp_type'                  => Setting::get('pb1_erp_type', 'On Net Total'),
             'pb1_erp_account'               => Setting::get('pb1_erp_account', ''),
-            'erp_auto_sync'                 => Setting::get('erp_auto_sync', '1'),
+            'do_shipping_erp_account'       => Setting::get('do_shipping_erp_account', ''),
+            'pos_shipping_erp_account'      => Setting::get('pos_shipping_erp_account', ''),
+            'do_discount_erp_account'       => Setting::get('do_discount_erp_account', ''),
+            'erp_auto_sync'                => Setting::get('erp_auto_sync', '1'),
             'stock_auto_sync'               => Setting::get('stock_auto_sync', '0'),
         ];
 
@@ -407,6 +410,9 @@ class ErpSyncController extends Controller
             'service_charge_erp_account'    => 'nullable|string|max:200',
             'pb1_erp_type'                  => 'nullable|in:' . implode(',', $chargeTypes),
             'pb1_erp_account'               => 'nullable|string|max:200',
+            'do_shipping_erp_account'       => 'nullable|string|max:200',
+            'pos_shipping_erp_account'      => 'nullable|string|max:200',
+            'do_discount_erp_account'       => 'nullable|string|max:200',
             'erp_auto_sync'                 => 'nullable|in:0,1',
             'stock_auto_sync'               => 'nullable|in:0,1',
         ]);
@@ -419,6 +425,8 @@ class ErpSyncController extends Controller
             'erpnext_tax_account',
             'service_charge_erp_type','service_charge_erp_account',
             'pb1_erp_type','pb1_erp_account',
+            'do_shipping_erp_account','pos_shipping_erp_account',
+            'do_discount_erp_account',
         ];
 
         foreach ($request->only($keys) as $k => $v) {

@@ -21,6 +21,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Cookie\CookieJar;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\RequestException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Psr\Http\Message\ResponseInterface;
@@ -187,6 +188,11 @@ class ErpNextService
         // sudah pernah dibuat (termasuk yang tertinggal sebagai draft karena submitnya
         // gagal) tidak dibuat ulang, cukup diselesaikan submit-nya.
         if (! empty($transaction->erp_pos_invoice)) {
+            $mismatch = $this->posShippingMismatch($transaction, $transaction->erp_pos_invoice, null);
+            if ($mismatch !== null) {
+                return $mismatch;
+            }
+
             return $this->submitPosInvoice($transaction, $transaction->erp_pos_invoice, null);
         }
 
@@ -200,6 +206,11 @@ class ErpNextService
                 'invoice_no' => $transaction->invoice_no,
                 'docname' => $existing,
             ]);
+
+            $mismatch = $this->posShippingMismatch($transaction, $existing, null);
+            if ($mismatch !== null) {
+                return $mismatch;
+            }
 
             return $this->submitPosInvoice($transaction, $existing, null);
         }
@@ -240,10 +251,82 @@ class ErpNextService
             return ['success' => false, 'error' => $errorBody];
         }
 
+        // Transaksi ber-ongkir: total ERP HPY harus sama dengan total kasir sebelum disubmit.
+        $mismatch = $this->posShippingMismatch($transaction, $docname, $data['data'] ?? null, $payload);
+        if ($mismatch !== null) {
+            return $mismatch;
+        }
+
         // Submit dipisahkan dari POST. Nomor dokumennya WAJIB tersimpan lebih dulu:
         // kalau submitnya gagal dan docname ikut hilang, sync berikutnya akan membuat
         // POS Invoice kedua sementara yang pertama tertinggal sebagai draft di ERP.
         return $this->submitPosInvoice($transaction, $docname, $payload, $data);
+    }
+
+    /** Akun ongkir kasir; kosong = ikut akun ongkir Delivery Order. */
+    public static function posShippingAccount(): string
+    {
+        $account = trim((string) Setting::get('pos_shipping_erp_account', ''));
+
+        return $account !== '' ? $account : trim((string) Setting::get('do_shipping_erp_account', ''));
+    }
+
+    /**
+     * Khusus transaksi ber-ongkir: bandingkan grand_total draft POS Invoice di ERP HPY
+     * dengan total transaksi. Sama (atau tanpa ongkir) = null. Berbeda atau tidak bisa
+     * dipastikan = hasil gagal, dokumen TIDAK disubmit; draft yang beda dihapus supaya
+     * sync ulang membuatnya dari awal. Dokumen yang sudah disubmit tidak disentuh.
+     */
+    private function posShippingMismatch(Transaction $transaction, ?string $docname, ?array $erpDoc, ?array $payload = null): ?array
+    {
+        if ((float) $transaction->shipping_charge <= 0 || ! $docname) {
+            return null;
+        }
+
+        if ($erpDoc === null || ! array_key_exists('grand_total', $erpDoc)) {
+            try {
+                $response = $this->client->get('/api/resource/POS%20Invoice/'.rawurlencode($docname));
+                $erpDoc = json_decode($response->getBody()->getContents(), true)['data'] ?? [];
+            } catch (\Throwable $e) {
+                $erpDoc = [];
+            }
+        }
+
+        if (! array_key_exists('grand_total', $erpDoc)) {
+            $error = 'Total POS Invoice '.$docname.' tidak bisa dibaca dari ERP HPY, belum disubmit. Sync ulang.';
+            $transaction->update(['erp_pos_invoice' => $docname, 'erp_sync_status' => 'failed', 'erp_sync_error' => $error]);
+
+            return ['success' => false, 'error' => $error, 'docname' => $docname];
+        }
+
+        $erpTotal = round((float) $erpDoc['grand_total'], 2);
+        $localTotal = round((float) $transaction->total, 2);
+        if (abs($erpTotal - $localTotal) < 0.01 || (int) ($erpDoc['docstatus'] ?? 0) === 1) {
+            return null;
+        }
+
+        $deleted = false;
+        try {
+            $this->client->delete('/api/resource/POS%20Invoice/'.rawurlencode($docname));
+            $deleted = true;
+        } catch (\Throwable $e) {
+            Log::warning('Hapus draft POS Invoice beda total gagal', ['docname' => $docname, 'error' => $e->getMessage()]);
+        }
+
+        $error = sprintf(
+            'POS Invoice tidak dikirim: total di ERP HPY Rp %s berbeda dari total kasir Rp %s.',
+            number_format($erpTotal, 2, ',', '.'),
+            number_format($localTotal, 2, ',', '.')
+        );
+        $transaction->update([
+            'erp_pos_invoice' => $deleted ? null : $docname,
+            'erp_sync_status' => 'failed',
+            'erp_sync_error' => $error,
+        ]);
+        $this->logSync('transaction', $transaction->id, $transaction->invoice_no, 'failed', $payload, null, $docname, $error);
+        Log::error('POS total mismatch', ['invoice_no' => $transaction->invoice_no, 'docname' => $docname, 'erp' => $erpTotal, 'local' => $localTotal]);
+
+        return ['success' => false, 'error' => $error];
     }
 
     /**
@@ -290,6 +373,13 @@ class ErpNextService
 
         $this->logSync('transaction', $transaction->id, $transaction->invoice_no,
             'success', $payload, $data, $docname);
+
+        // Dapur bisa menekan Selesai sebelum POS Invoice-nya tersinkron.
+        $card = StockRequest::where('transaction_id', $transaction->id)->where('kitchen_status', 'done')
+            ->whereNull('erp_kitchen_marked_at')->first();
+        if ($card) {
+            $this->markKasirKitchenDone($card);
+        }
 
         return ['success' => true, 'docname' => $docname];
     }
@@ -401,7 +491,9 @@ class ErpNextService
         // grand_total tercatat harga penuh sementara pembayaran sudah dipotong: laporan
         // omzet (baca grand_total) jadi lebih besar dari laporan MOP (baca payments),
         // dan invoice menyisakan outstanding_amount palsu.
-        $erpDiscPct = $couponDiscount > 0 ? 0 : $baseDiscPct;
+        // Transaksi ber-ongkir juga selalu dikirim nominal: bila ERP memakai dasar
+        // "Grand Total", persen ikut mendiskon ongkir (terbukti di sinona-test 24 Nov 2026).
+        $erpDiscPct = ($couponDiscount > 0 || (float) $transaction->shipping_charge > 0) ? 0 : $baseDiscPct;
         $erpDiscAmt = $baseDiscAmt + $couponDiscount;
 
         // Tetap kirim kode kuponnya sebagai jejak audit di dokumen ERP (tidak memicu
@@ -471,7 +563,7 @@ class ErpNextService
 
         $payload['taxes'] = $this->buildTaxesPayload($transaction, $company);
 
-        return $payload;
+        return $payload + $this->kitchenCardPayload($transaction);
     }
 
     private function buildTaxesPayload(Transaction $transaction, string $company): array
@@ -543,6 +635,22 @@ class ErpNextService
                 }
 
                 $taxes[] = $row;
+            }
+        }
+
+        // ── Ongkir ─────────────────────────────────────────────────────────
+        // Baris terakhir supaya tidak ikut jadi dasar "On Previous Row" baris lain.
+        $shipping = round((float) $transaction->shipping_charge, 2);
+        if ($shipping > 0) {
+            $account = self::posShippingAccount();
+            if ($account !== '') {
+                $taxes[] = [
+                    'charge_type' => 'Actual',
+                    'account_head' => $account,
+                    'description' => 'Ongkir',
+                    'tax_amount' => $shipping,
+                    'rate' => 0,
+                ];
             }
         }
 
@@ -968,9 +1076,204 @@ class ErpNextService
     }
 
     // =========================================================
+    // KARTU DAPUR KASIR
+    // =========================================================
+
+    /**
+     * Semua kode item ber-BOM aktif (BOM is_active = 1), disimpan 10 menit. Kalau ERP
+     * tidak bisa ditanya dipakai daftar terakhir; null bila belum pernah ada.
+     */
+    public function activeBomItemCodes(): ?array
+    {
+        $cached = Cache::get('erp_bom_items');
+        if (is_array($cached)) {
+            return $cached;
+        }
+
+        try {
+            $response = $this->client->get('/api/resource/BOM', [
+                'timeout' => 8,
+                'query' => [
+                    'fields' => '["item"]',
+                    'filters' => json_encode([['is_active', '=', 1]]),
+                    'limit_page_length' => 0,
+                ],
+            ]);
+            $codes = collect(json_decode($response->getBody(), true)['data'] ?? [])
+                ->pluck('item')->filter()->unique()->values()->toArray();
+            Cache::put('erp_bom_items', $codes, 600);
+            Cache::forever('erp_bom_items_terakhir', $codes);
+
+            return $codes;
+        } catch (\Throwable $e) {
+            Log::warning('activeBomItemCodes: ERP tidak bisa ditanya', ['error' => $e->getMessage()]);
+
+            return Cache::get('erp_bom_items_terakhir');
+        }
+    }
+
+    /**
+     * Beri tanda "selesai dapur" pada POS Invoice kartu kasir. Siklus Kasir di ERP HPY
+     * baru memproduksi + mengonsolidasi POS Invoice setelah tanda ini ada. Idempoten.
+     */
+    public function markKasirKitchenDone(StockRequest $card): array
+    {
+        if (! $card->isKasir() || $card->kitchen_status !== 'done' || $card->status !== 'submitted') {
+            return ['success' => false, 'error' => 'Kartu belum Selesai.'];
+        }
+
+        $docname = Transaction::withTrashed()->find($card->transaction_id)?->erp_pos_invoice;
+        if (! $docname) {
+            return ['success' => false, 'error' => 'POS Invoice belum tersinkron.'];
+        }
+
+        $path = '/api/resource/POS%20Invoice/'.rawurlencode($docname);
+        try {
+            $doc = json_decode($this->client->get($path, ['timeout' => 15])->getBody()->getContents(), true)['data'] ?? [];
+
+            if ((int) ($doc['docstatus'] ?? 0) === 2) {
+                // Sudah dibatalkan di ERP HPY: tidak ada yang perlu diproses lagi.
+                $card->update(['erp_kitchen_marked_at' => now(), 'erp_sync_status' => 'synced',
+                    'erp_sync_error' => 'POS Invoice '.$docname.' sudah dibatalkan di ERP HPY.']);
+
+                return ['success' => true, 'docname' => $docname];
+            }
+            // Masih Draft: submit-nya belum selesai. submitPosInvoice() memanggil ulang ke sini.
+            if ((int) ($doc['docstatus'] ?? 0) === 0) {
+                return ['success' => false, 'error' => 'POS Invoice '.$docname.' masih Draft di ERP HPY.'];
+            }
+            if ((int) ($doc['dapur_selesai'] ?? 0) !== 1) {
+                $response = $this->client->put($path, [
+                    'timeout' => 20,
+                    'json' => [
+                        'dapur_selesai' => 1,
+                        'dapur_selesai_pada' => $this->toLocal($card->kitchen_done_at ?? now())->format('Y-m-d H:i:s'),
+                    ],
+                ]);
+                $saved = json_decode($response->getBody()->getContents(), true)['data'] ?? [];
+                if ((int) ($saved['dapur_selesai'] ?? 0) !== 1) {
+                    throw new \RuntimeException('tanda selesai dapur tidak tersimpan di ERP HPY');
+                }
+            }
+        } catch (ConnectException $e) {
+            $card->update(['erp_sync_status' => 'failed', 'erp_sync_error' => 'ERP HPY tidak terjangkau, dikirim ulang otomatis.']);
+
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (\Throwable $e) {
+            $error = $e instanceof RequestException ? $this->extractError($e) : $e->getMessage();
+            $card->update(['erp_sync_status' => 'failed', 'erp_sync_error' => mb_substr($error, 0, 500)]);
+            Log::error('Tanda selesai dapur gagal', ['card' => $card->request_no, 'docname' => $docname, 'error' => $error]);
+
+            return ['success' => false, 'error' => $error];
+        }
+
+        $card->update(['erp_kitchen_marked_at' => now(), 'erp_sync_status' => 'synced', 'erp_sync_error' => null]);
+
+        return ['success' => true, 'docname' => $docname];
+    }
+
+    /** Field tanda dapur untuk payload POS Invoice; kosong bila transaksi tanpa kartu. */
+    private function kitchenCardPayload(Transaction $transaction): array
+    {
+        $ada = StockRequest::where('transaction_id', $transaction->id)->where('status', 'submitted')->exists();
+
+        return $ada ? ['tunggu_dapur' => 1] : [];
+    }
+
+    /**
+     * Penyesuaian stok untuk penjualan kasir yang belum terpotong di ERP HPY (POS Invoice
+     * belum Consolidated, atau belum tersinkron sama sekali). Tanpa BOM = barangnya sendiri
+     * berkurang. Ber-BOM = barang jadinya dibuat lalu terjual (netto nol), yang berkurang
+     * komponen BOM-nya — sama dengan keadaan sesudah Siklus Kasir memprosesnya.
+     *
+     * @return array<string,float>|null kode item => jumlah dikurangkan; null = tidak bisa dihitung
+     */
+    public function kasirPendingReductions(): ?array
+    {
+        $bomItems = $this->activeBomItemCodes();
+        if ($bomItems === null) {
+            return null;
+        }
+
+        try {
+            $response = $this->client->get('/api/resource/POS%20Invoice', [
+                'timeout' => 30,
+                'query' => [
+                    'fields' => '["name"]',
+                    'filters' => json_encode([['docstatus', '<', 2], ['status', '!=', 'Consolidated'], ['posting_date', '>=', now()->subDays(60)->format('Y-m-d')]]),
+                    'limit_page_length' => 0,
+                ],
+            ]);
+            $names = collect(json_decode($response->getBody(), true)['data'] ?? [])->pluck('name')->filter()->all();
+
+            $transactions = Transaction::with('items.product')
+                ->where('status', 'completed')
+                ->where(fn ($q) => $q->whereIn('erp_pos_invoice', $names ?: ['-'])
+                    ->orWhere(fn ($w) => $w->whereNull('erp_pos_invoice')->where('created_at', '>=', now()->subDays(2))))
+                ->get();
+
+            $sold = [];
+            foreach ($transactions as $transaction) {
+                foreach ($transaction->items as $item) {
+                    $code = $item->product?->erp_item_code ?? $item->product_sku;
+                    if ($code) {
+                        $sold[$code] = ($sold[$code] ?? 0) + (float) $item->quantity;
+                    }
+                }
+            }
+
+            $reduce = [];
+            foreach ($sold as $code => $qty) {
+                if (! in_array($code, $bomItems, true)) {
+                    $reduce[$code] = ($reduce[$code] ?? 0) + $qty;
+
+                    continue;
+                }
+                foreach ($this->activeBomComponents($code) as $component => $perUnit) {
+                    $reduce[$component] = ($reduce[$component] ?? 0) + $perUnit * $qty;
+                }
+            }
+
+            return $reduce;
+        } catch (\Throwable $e) {
+            Log::warning('kasirPendingReductions gagal', ['error' => $e->getMessage()]);
+
+            return null;
+        }
+    }
+
+    /** Komponen BOM aktif satu item (satu tingkat), per 1 unit. Disimpan 1 jam. */
+    private function activeBomComponents(string $itemCode): array
+    {
+        return Cache::remember('erp_bom_komponen_'.md5($itemCode), 3600, function () use ($itemCode) {
+            $response = $this->client->get('/api/resource/BOM', [
+                'timeout' => 15,
+                'query' => [
+                    'fields' => '["name"]',
+                    'filters' => json_encode([['item', '=', $itemCode], ['is_active', '=', 1]]),
+                    'order_by' => 'modified desc',
+                    'limit_page_length' => 1,
+                ],
+            ]);
+            $name = json_decode($response->getBody(), true)['data'][0]['name'] ?? null;
+            if (! $name) {
+                return [];
+            }
+            $bom = json_decode($this->client->get('/api/resource/BOM/'.rawurlencode($name), ['timeout' => 15])->getBody(), true)['data'] ?? [];
+            $per = (float) ($bom['quantity'] ?? 1) ?: 1.0;
+            $rows = [];
+            foreach ($bom['items'] ?? [] as $row) {
+                $rows[$row['item_code']] = ($rows[$row['item_code']] ?? 0) + (float) ($row['stock_qty'] ?? $row['qty']) / $per;
+            }
+
+            return $rows;
+        });
+    }
+
+    // =========================================================
     // PULL STOCK FROM BIN (filtered by warehouse name)
     // =========================================================
-    public function pullStockFromBin(string $warehouseName): array
+    public function pullStockFromBin(string $warehouseName, bool $kurangiKasir = true): array
     {
         try {
             $response = $this->client->get('/api/resource/Bin', [
@@ -983,8 +1286,26 @@ class ErpNextService
             ]);
 
             $data = json_decode($response->getBody()->getContents(), true);
+            $bins = $data['data'] ?? [];
 
-            return ['success' => true, 'data' => $data['data'] ?? []];
+            // Penjualan kasir yang masih menunggu dapur belum terpotong di ERP HPY. Kalau
+            // penyesuaiannya tidak bisa dihitung, lebih baik stok lama dibiarkan.
+            if ($kurangiKasir && StockRequest::kasirAktif() && Warehouse::getDefault()?->name === $warehouseName) {
+                $reduce = $this->kasirPendingReductions();
+                if ($reduce === null) {
+                    return ['success' => false, 'error' => 'Penjualan kasir yang menunggu dapur tidak bisa dihitung, stok tidak diperbarui.'];
+                }
+                foreach ($bins as &$bin) {
+                    // Kekurangannya ditambal auto plug saat diproses, jadi ujungnya 0, bukan minus.
+                    $cut = $reduce[$bin['item_code']] ?? 0;
+                    if ($cut > 0) {
+                        $bin['actual_qty'] = max(min(0, $bin['actual_qty']), $bin['actual_qty'] - $cut);
+                    }
+                }
+                unset($bin);
+            }
+
+            return ['success' => true, 'data' => $bins];
 
         } catch (RequestException $e) {
             return ['success' => false, 'error' => $this->extractError($e)];
@@ -1654,12 +1975,30 @@ class ErpNextService
             ])),
         ];
 
+        // Diskon + ongkir. Gagal di sini (akun ongkir belum diatur) = SO tidak
+        // dikirim sama sekali, supaya tidak ada SO yang totalnya beda dari DO.
+        $adjust = $this->deliveryOrderAdjustments($order);
+        if (isset($adjust['error'])) {
+            $order->update(['erp_sync_status' => 'failed', 'erp_sync_error' => $adjust['error']]);
+
+            return ['success' => false, 'error' => $adjust['error']];
+        }
+        $payload = array_merge($payload, $adjust);
+
         Log::info('DeliveryOrder SO payload', ['order' => $order->order_no, 'payload' => $payload]);
 
         try {
             $response = $this->client->post('/api/resource/Sales%20Order', ['json' => $payload]);
             $data = json_decode($response->getBody()->getContents(), true);
             $docname = $data['data']['name'] ?? null;
+
+            // Total yang dihitung ERP HPY harus sama dengan total DO sebelum disubmit.
+            $mismatch = $this->deliveryOrderTotalMismatch($order, $data['data'] ?? [], 'Sales Order', $docname);
+            if ($mismatch !== null) {
+                $order->update(['erp_sync_status' => 'failed', 'erp_sync_error' => $mismatch]);
+
+                return ['success' => false, 'error' => $mismatch];
+            }
         } catch (ConnectException $e) {
             Log::warning('SO auto-sync: network unreachable', ['order' => $order->order_no]);
 
@@ -1799,12 +2138,50 @@ class ErpNextService
             ])),
         ];
 
+        // Diskon + ongkir yang sama persis dengan Sales Order-nya.
+        $adjust = $this->deliveryOrderAdjustments($order);
+        if (isset($adjust['error'])) {
+            $order->update(['erp_si_sync_error' => $adjust['error']]);
+
+            return ['success' => false, 'error' => $adjust['error']];
+        }
+        $payload = array_merge($payload, $adjust);
+
+        // Akun diskon (hanya Sales Invoice — Sales Order tidak membuat jurnal).
+        $discountAccount = $this->deliveryOrderDiscountAccount($order);
+        if (isset($discountAccount['error'])) {
+            $order->update(['erp_si_sync_error' => $discountAccount['error']]);
+
+            return ['success' => false, 'error' => $discountAccount['error']];
+        }
+        $payload = array_merge($payload, $discountAccount);
+
         Log::info('DeliveryOrder SI payload', ['order' => $order->order_no, 'payload' => $payload]);
 
         try {
             $response = $this->client->post('/api/resource/Sales%20Invoice', ['json' => $payload]);
             $data = json_decode($response->getBody()->getContents(), true);
             $docname = $data['data']['name'] ?? null;
+
+            // Total yang dihitung ERP HPY harus sama dengan total DO sebelum disubmit.
+            $mismatch = $this->deliveryOrderTotalMismatch($order, $data['data'] ?? [], 'Sales Invoice', $docname);
+            // Akun diskon yang dikirim harus benar-benar tersimpan di draft.
+            if ($mismatch === null && isset($discountAccount['additional_discount_account'])
+                && ($data['data']['additional_discount_account'] ?? null) !== $discountAccount['additional_discount_account']) {
+                if ($docname) {
+                    try {
+                        $this->client->delete('/api/resource/Sales%20Invoice/'.rawurlencode($docname));
+                    } catch (\Throwable $e) {
+                        Log::warning('Hapus draft SI akun diskon gagal', ['docname' => $docname, 'error' => $e->getMessage()]);
+                    }
+                }
+                $mismatch = 'Sales Invoice tidak dikirim: Akun Diskon "'.$discountAccount['additional_discount_account'].'" tidak tersimpan di ERP HPY (periksa nama akun).';
+            }
+            if ($mismatch !== null) {
+                $order->update(['erp_si_sync_error' => $mismatch]);
+
+                return ['success' => false, 'error' => $mismatch];
+            }
         } catch (ConnectException $e) {
             Log::warning('SI auto-sync: network unreachable', ['order' => $order->order_no]);
 
@@ -1840,6 +2217,133 @@ class ErpNextService
         ]);
 
         return ['success' => true, 'sales_invoice' => $docname, 'docname' => $docname];
+    }
+
+    /**
+     * Bagian payload Sales Order / Sales Invoice untuk diskon dan ongkir sebuah DO.
+     *
+     * - Diskon  : `discount_amount` nominal rupiah (bukan persen, supaya ERP tidak
+     *             membulatkan sendiri), dasar "Grand Total". ERP HPY v13 menyimpan
+     *             dasar itu apa pun yang dikirim (terbukti di sinona-test 24 Nov 2026:
+     *             dikirim "Net Total", tersimpan "Grand Total"), jadi dikirim sama
+     *             dengan yang tersimpan. Karena ongkir berjenis "Actual", ERP
+     *             mengecualikannya dari dasar diskon: hasilnya identik dengan
+     *             diskon atas Net Total.
+     * - Ongkir  : satu baris Sales Taxes and Charges berjenis "Actual" ke akun
+     *             pada Setting `do_shipping_erp_account`.
+     *
+     * Hasilnya grand_total ERP = subtotal - diskon + ongkir = `delivery_orders.total`.
+     * Mengembalikan ['error' => ...] bila ongkir ada tetapi akunnya belum diatur.
+     */
+    private function deliveryOrderAdjustments(DeliveryOrder $order): array
+    {
+        $extra = [];
+
+        $discount = round((float) $order->discount_amount, 2);
+        if ($discount > 0) {
+            $extra['apply_discount_on'] = 'Grand Total';
+            $extra['discount_amount'] = $discount;
+        }
+
+        $shipping = round((float) $order->shipping_charge, 2);
+        if ($shipping > 0) {
+            $account = trim((string) Setting::get('do_shipping_erp_account', ''));
+            if ($account === '') {
+                return ['error' => 'Order ini punya ongkir, tetapi Akun Ongkir Delivery Order belum diatur (menu Sync ERP > pengaturan). Isi dulu akunnya, lalu sync ulang.'];
+            }
+            $extra['taxes'] = [[
+                'charge_type' => 'Actual',
+                'account_head' => $account,
+                'description' => 'Ongkir',
+                'tax_amount' => $shipping,
+                'rate' => 0,
+            ]];
+        }
+
+        return $extra;
+    }
+
+    /**
+     * Akun diskon Sales Invoice sebuah DO (Setting `do_discount_erp_account`).
+     *
+     * Dengan "Enable Discount Accounting" aktif di ERP HPY, diskon dibukukan debit ke
+     * akun ini dan penjualan tetap tercatat kotor. ERP HPY v13 mewajibkan cost center
+     * di kepala faktur untuk akun Laba Rugi (terbukti di sinona-test 26 Nov 2026: tanpa
+     * itu faktur ditolak walau Company punya default cost center), jadi cost center
+     * default Company ikut dikirim.
+     *
+     * Setting kosong atau DO tanpa diskon → [] (perilaku lama: diskon memotong penjualan).
+     */
+    private function deliveryOrderDiscountAccount(DeliveryOrder $order): array
+    {
+        $account = trim((string) Setting::get('do_discount_erp_account', ''));
+        if ($account === '' || round((float) $order->discount_amount, 2) <= 0) {
+            return [];
+        }
+
+        $costCenter = $this->companyDefaultCostCenter();
+        if ($costCenter === null) {
+            return ['error' => 'Order ini berdiskon dan Akun Diskon Delivery Order diatur, tetapi default Cost Center perusahaan di ERP HPY tidak bisa dibaca. Coba sync ulang.'];
+        }
+
+        return ['additional_discount_account' => $account, 'cost_center' => $costCenter];
+    }
+
+    /** Default cost center Company di ERP HPY (field `cost_center`), atau null. */
+    private function companyDefaultCostCenter(): ?string
+    {
+        $company = (string) Setting::get('erpnext_company', env('ERPNEXT_COMPANY', ''));
+        if ($company === '') {
+            return null;
+        }
+
+        try {
+            $response = $this->client->get('/api/resource/Company/'.rawurlencode($company));
+            $data = json_decode($response->getBody()->getContents(), true);
+            $cc = trim((string) ($data['data']['cost_center'] ?? ''));
+
+            return $cc !== '' ? $cc : null;
+        } catch (\Throwable $e) {
+            Log::warning('Baca default cost center Company gagal', ['company' => $company, 'error' => $e->getMessage()]);
+
+            return null;
+        }
+    }
+
+    /**
+     * Bandingkan grand_total dokumen draft di ERP dengan total DO.
+     * Bila berbeda: hapus draft itu dan kembalikan pesan galat (dokumen tidak disubmit).
+     * Bila sama (atau ERP tidak mengembalikan grand_total): null.
+     */
+    private function deliveryOrderTotalMismatch(DeliveryOrder $order, array $erpDoc, string $doctype, ?string $docname): ?string
+    {
+        if (! array_key_exists('grand_total', $erpDoc)) {
+            return null;
+        }
+
+        $erpTotal = round((float) $erpDoc['grand_total'], 2);
+        $localTotal = round((float) $order->total, 2);
+        if (abs($erpTotal - $localTotal) < 0.01) {
+            return null;
+        }
+
+        if ($docname) {
+            try {
+                $this->client->delete('/api/resource/'.rawurlencode($doctype).'/'.rawurlencode($docname));
+            } catch (\Throwable $e) {
+                Log::warning('Hapus draft beda total gagal', ['doctype' => $doctype, 'docname' => $docname, 'error' => $e->getMessage()]);
+            }
+        }
+
+        $msg = sprintf(
+            '%s tidak dikirim: total di ERP HPY Rp %s berbeda dari total order Rp %s.',
+            $doctype,
+            number_format($erpTotal, 2, ',', '.'),
+            number_format($localTotal, 2, ',', '.')
+        );
+        Log::error('DeliveryOrder total mismatch', ['order' => $order->order_no, 'doctype' => $doctype, 'docname' => $docname, 'erp' => $erpTotal, 'local' => $localTotal]);
+
+        return $msg;
     }
 
     /**
@@ -2954,6 +3458,259 @@ class ErpNextService
             return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
         } catch (RequestException $e) {
             return ['success' => false, 'error' => $this->extractError($e)];
+        }
+    }
+
+    /**
+     * Pembayaran Delivery Order dari HPYERP: Payment Entry (Receive, submitted)
+     * yang mengalokasikan ke Sales Invoice / Sales Order sebuah DO,
+     * dikelompokkan menurut TANGGAL BAYAR (posting_date Payment Entry). Tanggal & jam
+     * input pembayaran (creation) ikut dikembalikan sebagai informasi (input_at).
+     * Pembayaran DO yang gagal sync / dibatalkan otomatis tidak ikut.
+     *
+     * @return array{success:bool,data?:array<int,array{name:string,posting_date:string,input_at:string,mode_of_payment:string,paid_amount:float}>,error?:string}
+     */
+    public function fetchDoPaymentEntries(string $dateFrom, string $dateTo): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        $company = Setting::get('erpnext_company', env('ERPNEXT_COMPANY', ''));
+        if (! $company) {
+            return ['success' => false, 'error' => 'Company ERP HPY belum diset.'];
+        }
+
+        // Pembayaran DO = Payment Entry (Receive, submitted) yang mengalokasikan ke
+        // Sales Invoice / Sales Order milik sebuah Delivery Order. Dicari langsung di
+        // HPYERP lewat tabel referensi Payment Entry, jadi PE yang dibuat dari HPYSync
+        // maupun langsung di HPYERP ikut terbaca; yang dibatalkan tidak. Nilai = jumlah
+        // yang dialokasikan ke dokumen DO (bukan seluruh paid_amount PE).
+        $orders = \App\Models\DeliveryOrder::query()->get(['order_no', 'erp_sales_invoice', 'erp_sales_order']);
+        $refToOrder = []; // nama SI/SO => nomor DO
+        foreach ($orders as $o) {
+            foreach ([$o->erp_sales_invoice, $o->erp_sales_order] as $ref) {
+                if ($ref) {
+                    $refToOrder[$ref] = $o->order_no;
+                }
+            }
+        }
+        $refs = array_keys($refToOrder);
+
+        if (empty($refs)) {
+            return ['success' => true, 'data' => []];
+        }
+
+        $fields = json_encode([
+            'name',
+            'posting_date',
+            'creation',
+            'party',
+            'mode_of_payment',
+            '`tabPayment Entry Reference`.reference_name',
+            '`tabPayment Entry Reference`.allocated_amount',
+        ]);
+        $byPe = []; // nama PE => baris
+
+        try {
+            foreach (array_chunk($refs, 100) as $chunk) {
+                $start = 0;
+                $batchSize = 500;
+                do {
+                    $response = $this->client->get('/api/resource/Payment Entry', [
+                        'query' => [
+                            'fields' => $fields,
+                            'filters' => json_encode([
+                                ['company', '=', $company],
+                                ['docstatus', '=', 1],
+                                ['payment_type', '=', 'Receive'],
+                                ['posting_date', 'between', [$dateFrom, $dateTo]],
+                                ['Payment Entry Reference', 'reference_name', 'in', $chunk],
+                            ]),
+                            'limit_start' => $start,
+                            'limit_page_length' => $batchSize,
+                        ],
+                        'timeout' => 120,
+                    ]);
+                    $body = json_decode($response->getBody()->getContents(), true);
+                    $rows = $body['data'] ?? [];
+                    foreach ($rows as $r) {
+                        $n = $r['name'];
+                        if (! isset($byPe[$n])) {
+                            $byPe[$n] = [
+                                'name' => $n,
+                                // Tanggal laporan DO = TANGGAL BAYAR (posting_date Payment Entry).
+                                // Tanggal & jam input (creation) hanya informasi di rincian.
+                                'posting_date' => substr((string) ($r['posting_date'] ?? ''), 0, 10),
+                                'input_at' => substr((string) ($r['creation'] ?? ''), 0, 16),
+                                'mode_of_payment' => $r['mode_of_payment'],
+                                'party' => $r['party'] ?? '',
+                                'order_nos' => [],
+                                'paid_amount' => 0.0,
+                            ];
+                        }
+                        $ono = $refToOrder[$r['reference_name'] ?? ''] ?? null;
+                        if ($ono && ! in_array($ono, $byPe[$n]['order_nos'], true)) {
+                            $byPe[$n]['order_nos'][] = $ono;
+                        }
+                        $byPe[$n]['paid_amount'] += (float) ($r['allocated_amount'] ?? 0);
+                    }
+                    $start += $batchSize;
+                } while (count($rows) === $batchSize);
+            }
+
+            return ['success' => true, 'data' => array_values($byPe)];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * DO yang belum (lunas) dibayar: Sales Invoice DO (submitted) di HPYERP yang masih
+     * punya sisa tagihan. Tanggal = tanggal DO. DO batal dan DO tanpa Sales Invoice
+     * tidak ikut (sisa tagihannya belum ada di HPYERP).
+     *
+     * @return array{success:bool,data?:array<int,array<string,mixed>>,error?:string}
+     */
+    public function fetchDoUnpaid(string $dateFrom, string $dateTo): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        $orders = \App\Models\DeliveryOrder::with('customer')
+            ->whereNotNull('erp_sales_invoice')
+            ->where('status', '!=', 'cancelled')
+            ->whereBetween('order_date', [$dateFrom, $dateTo])
+            ->get();
+
+        if ($orders->isEmpty()) {
+            return ['success' => true, 'data' => []];
+        }
+
+        $bySi = $orders->keyBy('erp_sales_invoice');
+        $fields = json_encode(['name', 'grand_total', 'outstanding_amount']);
+        $rows = [];
+
+        try {
+            foreach (array_chunk($bySi->keys()->all(), 100) as $chunk) {
+                $response = $this->client->get('/api/resource/Sales Invoice', [
+                    'query' => [
+                        'fields' => $fields,
+                        'filters' => json_encode([
+                            ['name', 'in', $chunk],
+                            ['docstatus', '=', 1],
+                            ['outstanding_amount', '>', 0],
+                        ]),
+                        'limit_page_length' => 500,
+                    ],
+                    'timeout' => 120,
+                ]);
+                $body = json_decode($response->getBody()->getContents(), true);
+                foreach ($body['data'] ?? [] as $si) {
+                    $o = $bySi[$si['name']] ?? null;
+                    if (! $o) {
+                        continue;
+                    }
+                    $outstanding = (float) $si['outstanding_amount'];
+                    $total = (float) $si['grand_total'];
+                    $rows[] = [
+                        'date' => $o->order_date->format('Y-m-d'),
+                        'order_no' => $o->order_no,
+                        'customer' => $o->customer->name ?? '',
+                        'total' => $total,
+                        'paid' => max(0.0, $total - $outstanding),
+                        'outstanding' => $outstanding,
+                        'sales_invoice' => $si['name'],
+                        'receivable' => (bool) $o->bill_as_receivable,
+                    ];
+                }
+            }
+
+            usort($rows, fn ($a, $b) => [$b['date'], $b['order_no']] <=> [$a['date'], $a['order_no']]);
+
+            return ['success' => true, 'data' => $rows];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Baris item Sales Invoice (submitted) dalam rentang posting_date, untuk Laporan
+     * Penjualan per Item. Sumber tunggal = Sales Invoice HPYERP: penjualan kasir masuk
+     * lewat Sales Invoice konsolidasi POS (is_pos=1), DO/backoffice lewat Sales Invoice
+     * biasa (is_pos=0). Retur (is_return=1) ikut dengan qty & nilai negatif.
+     *
+     * Query ke parent "Sales Invoice" sambil menarik field child lewat join — listing
+     * langsung "Sales Invoice Item" ditolak Frappe (PermissionError).
+     *
+     * @return array{success:bool,data?:array<int,array<string,mixed>>,error?:string}
+     */
+    public function fetchSalesInvoiceItems(string $dateFrom, string $dateTo): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        $fields = json_encode([
+            'name',
+            'posting_date',
+            'customer',
+            'is_pos',
+            'is_return',
+            '`tabSales Invoice Item`.item_code',
+            '`tabSales Invoice Item`.item_name',
+            '`tabSales Invoice Item`.item_group',
+            '`tabSales Invoice Item`.stock_uom',
+            '`tabSales Invoice Item`.stock_qty',
+            '`tabSales Invoice Item`.amount',
+            '`tabSales Invoice Item`.net_amount',
+        ]);
+        $filters = json_encode([
+            ['posting_date', 'between', [$dateFrom, $dateTo]],
+            ['docstatus', '=', 1],
+        ]);
+
+        $rows = [];
+        $start = 0;
+        $batchSize = 1000;
+
+        try {
+            do {
+                $response = $this->client->get('/api/resource/Sales Invoice', [
+                    'query' => [
+                        'fields' => $fields,
+                        'filters' => $filters,
+                        // Urutan stabil supaya paging tidak melompati / menggandakan baris.
+                        'order_by' => '`tabSales Invoice`.name asc, `tabSales Invoice Item`.idx asc',
+                        'limit_start' => $start,
+                        'limit_page_length' => $batchSize,
+                    ],
+                    'timeout' => 120,
+                ]);
+                $body = json_decode($response->getBody()->getContents(), true);
+                $batch = $body['data'] ?? [];
+                foreach ($batch as $r) {
+                    $rows[] = $r;
+                }
+                $start += $batchSize;
+            } while (count($batch) === $batchSize);
+
+            return ['success' => true, 'data' => $rows];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
         }
     }
 

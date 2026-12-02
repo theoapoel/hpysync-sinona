@@ -65,6 +65,7 @@ class PullingOrderController extends Controller
 
         if (! $type || $type === 'fg_request') {
             $srQuery = StockRequest::with('requester', 'deliveryOrder')
+                ->whereNull('transaction_id') // kartu kasir hanya info ke dapur
                 ->where('status', '!=', 'cancelled');
 
             if ($search) {

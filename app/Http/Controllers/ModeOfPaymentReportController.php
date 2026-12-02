@@ -3,11 +3,14 @@
 namespace App\Http\Controllers;
 
 use App\Models\Setting;
+use App\Models\User;
 use App\Services\ErpNextService;
 use Illuminate\Http\Request;
 
 class ModeOfPaymentReportController extends Controller
 {
+    private const DO_OWNER = 'Backoffice (DO)';
+
     public function index()
     {
         $posProfile = Setting::get('erpnext_pos_profile', '');
@@ -29,6 +32,7 @@ class ModeOfPaymentReportController extends Controller
             'date_from' => 'required|date',
             'date_to' => 'required|date|after_or_equal:date_from',
             'pos_profile' => 'nullable|string|max:255',
+            'source' => 'nullable|in:all,pos,do',
         ]);
 
         $erp = new ErpNextService;
@@ -49,16 +53,68 @@ class ModeOfPaymentReportController extends Controller
             $dateFrom = $dateTo = today()->toDateString();
         }
 
-        $result = $erp->fetchPosRegister(
-            $dateFrom,
-            $dateTo,
-            $request->input('pos_profile', ''),
-            $owner
-        );
-
-        if (! $result['success']) {
-            return response()->json(['success' => false, 'error' => $result['error']], 422);
+        // Filter sumber: all | pos | do. Pembayaran DO dicatat backoffice (bukan per kasir),
+        // jadi untuk kasir yang dibatasi ke transaksinya sendiri sumber DO dikecualikan.
+        $source = $request->input('source', 'all');
+        if (! in_array($source, ['all', 'pos', 'do'], true)) {
+            $source = 'all';
         }
+        if ($owner !== '') {
+            $source = 'pos';
+        }
+        $withPos = $source !== 'do';
+        $withDo = $source !== 'pos';
+
+        $data = [];
+        $doPayments = [];
+        $doUnpaid = [];
+
+        if ($withPos) {
+            $result = $erp->fetchPosRegister(
+                $dateFrom,
+                $dateTo,
+                $request->input('pos_profile', ''),
+                $owner
+            );
+
+            if (! $result['success']) {
+                return response()->json(['success' => false, 'error' => $result['error']], 422);
+            }
+            $data = $result['data'];
+        }
+
+        if ($withDo) {
+            $doResult = $erp->fetchDoPaymentEntries($dateFrom, $dateTo);
+            if (! $doResult['success']) {
+                return response()->json(['success' => false, 'error' => $doResult['error']], 422);
+            }
+            $unpaidResult = $erp->fetchDoUnpaid($dateFrom, $dateTo);
+            if (! $unpaidResult['success']) {
+                return response()->json(['success' => false, 'error' => $unpaidResult['error']], 422);
+            }
+            $doUnpaid = $unpaidResult['data'];
+
+            foreach ($doResult['data'] as $pe) {
+                $data[] = [
+                    'posting_date' => $pe['posting_date'] ?? null,
+                    'mode_of_payment' => $pe['mode_of_payment'] ?? '',
+                    'grand_total' => (float) ($pe['paid_amount'] ?? 0),
+                    'owner' => self::DO_OWNER,
+                ];
+                $doPayments[] = [
+                    'date' => $pe['posting_date'] ?? null,
+                    'input_at' => $pe['input_at'] ?? '',
+                    'orders' => implode(', ', $pe['order_nos'] ?? []),
+                    'customer' => $pe['party'] ?? '',
+                    'mode' => $pe['mode_of_payment'] ?? '',
+                    'amount' => (float) ($pe['paid_amount'] ?? 0),
+                    'payment_entry' => $pe['name'] ?? '',
+                ];
+            }
+        }
+
+        $result = ['success' => true, 'data' => $data];
+        usort($doPayments, fn ($a, $b) => [$b['date'], $b['payment_entry']] <=> [$a['date'], $a['payment_entry']]);
 
         // Nilai transaksi diambil dari grand_total, bukan paid_amount — lihat catatan
         // di ErpNextService::fetchPosRegister().
@@ -87,6 +143,16 @@ class ModeOfPaymentReportController extends Controller
             $txPerDate[$date] = ($txPerDate[$date] ?? 0) + 1;
         }
 
+        // DO belum dibayar -> kolom terpisah "Belum Dibayar" per tanggal DO (di luar total
+        // pembayaran). Tanggal yang hanya punya DO belum bayar tetap dibuatkan barisnya.
+        $unpaidByDate = [];
+        foreach ($doUnpaid as $u) {
+            $d = $u['date'];
+            $unpaidByDate[$d]['count'] = ($unpaidByDate[$d]['count'] ?? 0) + 1;
+            $unpaidByDate[$d]['total'] = ($unpaidByDate[$d]['total'] ?? 0) + $u['outstanding'];
+            $matrix[$d] = $matrix[$d] ?? [];
+        }
+
         arsort($modeTotals);
         $modes = array_keys($modeTotals);
         ksort($matrix);
@@ -97,6 +163,8 @@ class ModeOfPaymentReportController extends Controller
         $modeTotals = array_fill_keys($modes, ['count' => 0, 'total' => 0.0]);
         $grandCount = 0;
         $grandTotal = 0.0;
+        $unpaidCount = 0;
+        $unpaidTotal = 0.0;
 
         foreach ($matrix as $date => $byMode) {
             $cells = [];
@@ -116,14 +184,17 @@ class ModeOfPaymentReportController extends Controller
                 'cells' => $cells,
                 'total' => $rowTotal,
                 'count' => $rowCount,
+                'unpaid' => $unpaidByDate[$date] ?? ['count' => 0, 'total' => 0.0],
             ];
+            $unpaidCount += $unpaidByDate[$date]['count'] ?? 0;
+            $unpaidTotal += $unpaidByDate[$date]['total'] ?? 0.0;
             $grandCount += $rowCount;
             $grandTotal += $rowTotal;
         }
 
         // Rekap per kasir (owner POS Invoice = email ERP User). Petakan email → nama lokal.
         $owners = array_keys($byCashier);
-        $ownerNames = \App\Models\User::whereIn('email', $owners)->pluck('name', 'email')->all();
+        $ownerNames = User::whereIn('email', $owners)->pluck('name', 'email')->all();
 
         $cashierRows = [];
         foreach ($byCashier as $owner => $byMode) {
@@ -154,10 +225,13 @@ class ModeOfPaymentReportController extends Controller
             'modes' => $modes,
             'rows' => $rows,
             'cashier_rows' => $cashierRows,
+            'do_payments' => $doPayments,
+            'do_unpaid' => $doUnpaid,
             'totals' => [
                 'per_mode' => $modeTotals,
                 'grand_count' => $grandCount,
                 'grand_total' => $grandTotal,
+                'unpaid' => ['count' => $unpaidCount, 'total' => $unpaidTotal],
             ],
         ]);
     }
