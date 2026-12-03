@@ -38,6 +38,7 @@ class RolePermission extends Model
             'mop_report'     => ['label' => 'Laporan Pembayaran', 'icon' => 'fa-wallet'],
             'do_report'      => ['label' => 'Laporan DO',        'icon' => 'fa-file-invoice-dollar'],
             'sales_item_report' => ['label' => 'Laporan Penjualan Item', 'icon' => 'fa-chart-bar'],
+            'daily_sales_report' => ['label' => 'Laporan Penjualan Harian', 'icon' => 'fa-calendar-day'],
             // Sistem (dulu admin-only — default OFF untuk non-admin, lihat sensitiveModules())
             'coupons'        => ['label' => 'Kupon',             'icon' => 'fa-ticket-alt'],
             'users'          => ['label' => 'Manajemen User',    'icon' => 'fa-users-cog'],

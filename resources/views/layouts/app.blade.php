@@ -331,6 +331,7 @@
             $canMopReport     = $u->hasPermission('mop_report');
             $canDoReport      = $u->hasPermission('do_report');
             $canSalesItemReport = $u->hasPermission('sales_item_report');
+            $canDailySalesReport = $u->hasPermission('daily_sales_report');
             $canCoupons       = $u->hasPermission('coupons');
             $canUsers         = $u->hasPermission('users');
             $canRoles         = $u->hasPermission('roles');
@@ -408,7 +409,7 @@
         @endif
         @endif
 
-        @if($canSync || $canOnlineReport || $canMopReport || $canDoReport || $canSalesItemReport)
+        @if($canSync || $canOnlineReport || $canMopReport || $canDoReport || $canSalesItemReport || $canDailySalesReport)
         <div class="nav-section">Integrasi</div>
         @if($canSync)
         <a href="{{ route('sync.index') }}" class="nav-item {{ request()->routeIs('sync.*') ? 'active' : '' }}">
@@ -429,6 +430,9 @@
         @endif
         @if($canSalesItemReport)
         {!! $navItem(route('sales-item-report.index'), 'fas fa-chart-bar', 'Penjualan Item', request()->routeIs('sales-item-report.*')) !!}
+        @endif
+        @if($canDailySalesReport)
+        {!! $navItem(route('daily-sales-report.index'), 'fas fa-calendar-day', 'Penjualan Harian', request()->routeIs('daily-sales-report.*')) !!}
         @endif
         @endif
 

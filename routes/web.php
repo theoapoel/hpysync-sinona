@@ -3,6 +3,7 @@
 use App\Http\Controllers\BackupController;
 use App\Http\Controllers\CouponController;
 use App\Http\Controllers\CustomerController;
+use App\Http\Controllers\DailySalesReportController;
 use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\DeliveryNoteController;
 use App\Http\Controllers\DeliveryOrderController;
@@ -348,6 +349,12 @@ Route::middleware('auth')->group(function () {
     Route::prefix('sales-item-report')->name('sales-item-report.')->middleware('permission:sales_item_report')->group(function () {
         Route::get('/', [SalesItemReportController::class, 'index'])->name('index');
         Route::post('/fetch', [SalesItemReportController::class, 'fetch'])->name('fetch');
+    });
+
+    // Laporan Penjualan Harian — Daily POS Sales V2 (kasir) + DO dari Sales Order HPYERP
+    Route::prefix('daily-sales-report')->name('daily-sales-report.')->middleware('permission:daily_sales_report')->group(function () {
+        Route::get('/', [DailySalesReportController::class, 'index'])->name('index');
+        Route::post('/fetch', [DailySalesReportController::class, 'fetch'])->name('fetch');
     });
 
     // Sync HPY — jalankan (permission:sync), konfigurasi (admin only)

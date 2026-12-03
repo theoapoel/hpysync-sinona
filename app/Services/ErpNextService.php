@@ -3715,6 +3715,315 @@ class ErpNextService
     }
 
     /**
+     * Baris report "Daily POS Sales V2" di HPYERP (Query Report, per tanggal × item dari
+     * POS Invoice). Dipakai apa adanya supaya angka kasir sama persis dengan HPYERP.
+     *
+     * @return array{success:bool,data?:array<int,array<string,mixed>>,error?:string}
+     */
+    public function fetchDailyPosSalesV2(string $dateFrom, string $dateTo, string $company, string $posProfile): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        try {
+            $response = $this->client->get('/api/method/frappe.desk.query_report.run', [
+                'query' => [
+                    'report_name' => 'Daily POS Sales V2',
+                    'filters' => json_encode([
+                        'from_date' => $dateFrom,
+                        'to_date' => $dateTo,
+                        'company' => $company,
+                        'pos' => $posProfile,
+                    ]),
+                ],
+                'timeout' => 180,
+            ]);
+            $body = json_decode($response->getBody()->getContents(), true);
+            $rows = [];
+            foreach ($body['message']['result'] ?? [] as $r) {
+                // Query Report menambahkan baris total ['Total', ...] — bukan baris data.
+                if (! is_array($r) || ! isset($r['item_code'])) {
+                    continue;
+                }
+                $rows[] = $r;
+            }
+
+            return ['success' => true, 'data' => $rows];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Baris penjualan Delivery Order dari Sales Order HPYERP (transaction_date dalam rentang,
+     * submitted), per baris SO, lengkap dengan HPP:
+     *  - bagian yang sudah dikirim: nilai keluar Stock Ledger Delivery Note (lewat so_detail);
+     *  - bagian yang belum dikirim: tarif cadangan seperti report V2
+     *    (Item Price "Standard Buying" → BOM total_cost → last_purchase_rate).
+     *
+     * @return array{success:bool,data?:array<int,array<string,mixed>>,error?:string}
+     */
+    public function fetchDoSalesLines(string $dateFrom, string $dateTo): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        try {
+            $soRows = $this->listAll('Sales Order', [
+                'name', 'po_no', 'customer', 'transaction_date', 'delivery_date',
+                '`tabSales Order Item`.name as so_detail',
+                '`tabSales Order Item`.item_code',
+                '`tabSales Order Item`.item_name',
+                '`tabSales Order Item`.item_group',
+                '`tabSales Order Item`.qty',
+                '`tabSales Order Item`.price_list_rate',
+                '`tabSales Order Item`.discount_amount',
+                '`tabSales Order Item`.net_amount',
+                '`tabSales Order Item`.delivered_qty',
+            ], [
+                ['transaction_date', 'between', [$dateFrom, $dateTo]],
+                ['docstatus', '=', 1],
+            ], '`tabSales Order`.name asc, `tabSales Order Item`.idx asc');
+
+            if (empty($soRows)) {
+                return ['success' => true, 'data' => []];
+            }
+
+            // Delivery Note (submitted) yang merujuk SO tsb → peta baris DN → so_detail.
+            $soNames = array_values(array_unique(array_column($soRows, 'name')));
+            $dnDetailToSo = [];
+            foreach (array_chunk($soNames, 80) as $chunk) {
+                $dnRows = $this->listAll('Delivery Note', [
+                    'name',
+                    '`tabDelivery Note Item`.name as dn_detail',
+                    '`tabDelivery Note Item`.so_detail',
+                ], [
+                    ['Delivery Note Item', 'against_sales_order', 'in', $chunk],
+                    ['docstatus', '=', 1],
+                ], '`tabDelivery Note`.name asc, `tabDelivery Note Item`.idx asc');
+                foreach ($dnRows as $d) {
+                    if (! empty($d['so_detail'])) {
+                        $dnDetailToSo[$d['dn_detail']] = ['so_detail' => $d['so_detail'], 'dn' => $d['name']];
+                    }
+                }
+            }
+
+            // Nilai keluar Stock Ledger per baris DN → dijumlah per so_detail.
+            $costBySo = [];   // so_detail => ['value' => float, 'qty' => float]
+            $dnNames = array_values(array_unique(array_column($dnDetailToSo, 'dn')));
+            foreach (array_chunk($dnNames, 80) as $chunk) {
+                $sle = $this->listAll('Stock Ledger Entry', [
+                    'voucher_detail_no', 'actual_qty', 'stock_value_difference',
+                ], [
+                    ['voucher_type', '=', 'Delivery Note'],
+                    ['voucher_no', 'in', $chunk],
+                    ['is_cancelled', '=', 0],
+                ], 'name asc');
+                foreach ($sle as $s) {
+                    $map = $dnDetailToSo[$s['voucher_detail_no']] ?? null;
+                    if (! $map) {
+                        continue;
+                    }
+                    $k = $map['so_detail'];
+                    $costBySo[$k]['value'] = ($costBySo[$k]['value'] ?? 0) - (float) $s['stock_value_difference'];
+                    $costBySo[$k]['qty'] = ($costBySo[$k]['qty'] ?? 0) - (float) $s['actual_qty'];
+                }
+            }
+
+            // Tarif cadangan untuk qty yang belum dikirim.
+            $needFallback = [];
+            foreach ($soRows as $r) {
+                if ((float) $r['qty'] - (float) ($costBySo[$r['so_detail']]['qty'] ?? 0) > 0.0001) {
+                    $needFallback[$r['item_code']] = true;
+                }
+            }
+            $fallback = $this->fallbackCostRates(array_keys($needFallback));
+
+            $lines = [];
+            foreach ($soRows as $r) {
+                $qty = (float) $r['qty'];
+                $delivered = $costBySo[$r['so_detail']] ?? ['value' => 0.0, 'qty' => 0.0];
+                $pending = max(0.0, $qty - $delivered['qty']);
+                $rate = $fallback[$r['item_code']] ?? 0.0;
+                $lines[] = [
+                    'sales_order' => $r['name'],
+                    'order_no' => (string) ($r['po_no'] ?? ''),
+                    'customer' => $r['customer'] ?? '',
+                    'date' => $r['transaction_date'],
+                    'delivery_date' => $r['delivery_date'],
+                    'item_code' => $r['item_code'],
+                    'item_name' => $r['item_name'],
+                    'item_group' => $r['item_group'],
+                    'qty' => $qty,
+                    'price' => (float) $r['price_list_rate'],
+                    'disc' => (float) $r['discount_amount'] * $qty,
+                    'net' => (float) $r['net_amount'],
+                    'cogs_value' => $delivered['value'] + $pending * $rate,
+                    'qty_estimated' => $pending,
+                ];
+            }
+
+            return ['success' => true, 'data' => $lines];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Retur penjualan non-kasir (Sales Invoice is_return=1, is_pos=0) dalam rentang tanggal.
+     * Qty & nilai negatif. HPP = nilai stok yang kembali menurut Stock Ledger (negatif);
+     * retur tanpa update_stock tidak menggerakkan stok → HPP 0.
+     *
+     * @return array{success:bool,data?:array<int,array<string,mixed>>,error?:string}
+     */
+    public function fetchNonPosReturnLines(string $dateFrom, string $dateTo): array
+    {
+        if (empty($this->baseUrl)) {
+            return ['success' => false, 'error' => 'URL ERP HPY belum dikonfigurasi.'];
+        }
+
+        try {
+            $rows = $this->listAll('Sales Invoice', [
+                'name', 'posting_date', 'customer',
+                '`tabSales Invoice Item`.name as si_detail',
+                '`tabSales Invoice Item`.item_code',
+                '`tabSales Invoice Item`.item_name',
+                '`tabSales Invoice Item`.item_group',
+                '`tabSales Invoice Item`.qty',
+                '`tabSales Invoice Item`.price_list_rate',
+                '`tabSales Invoice Item`.discount_amount',
+                '`tabSales Invoice Item`.net_amount',
+            ], [
+                ['posting_date', 'between', [$dateFrom, $dateTo]],
+                ['docstatus', '=', 1],
+                ['is_pos', '=', 0],
+                ['is_return', '=', 1],
+            ], '`tabSales Invoice`.name asc, `tabSales Invoice Item`.idx asc');
+
+            $valueByDetail = [];
+            foreach (array_chunk(array_values(array_unique(array_column($rows, 'name'))), 80) as $chunk) {
+                $sle = $this->listAll('Stock Ledger Entry', ['voucher_detail_no', 'stock_value_difference'], [
+                    ['voucher_type', '=', 'Sales Invoice'],
+                    ['voucher_no', 'in', $chunk],
+                    ['is_cancelled', '=', 0],
+                ], 'name asc');
+                foreach ($sle as $s) {
+                    $valueByDetail[$s['voucher_detail_no']] = ($valueByDetail[$s['voucher_detail_no']] ?? 0) + (float) $s['stock_value_difference'];
+                }
+            }
+
+            $lines = [];
+            foreach ($rows as $r) {
+                $qty = (float) $r['qty'];
+                $lines[] = [
+                    'sales_invoice' => $r['name'],
+                    'customer' => $r['customer'] ?? '',
+                    'date' => $r['posting_date'],
+                    'item_code' => $r['item_code'],
+                    'item_name' => $r['item_name'],
+                    'item_group' => $r['item_group'],
+                    'qty' => $qty,
+                    'price' => (float) $r['price_list_rate'],
+                    'disc' => (float) $r['discount_amount'] * $qty,
+                    'net' => (float) $r['net_amount'],
+                    // Stok masuk kembali (+) = HPP berkurang (−).
+                    'cogs_value' => -($valueByDetail[$r['si_detail']] ?? 0.0),
+                ];
+            }
+
+            return ['success' => true, 'data' => $lines];
+        } catch (ConnectException $e) {
+            return ['success' => false, 'error' => 'Network unreachable', 'network_error' => true];
+        } catch (RequestException $e) {
+            return ['success' => false, 'error' => $this->extractError($e)];
+        } catch (\Exception $e) {
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Tarif HPP cadangan per item, urutan sama dengan report Daily POS Sales V2:
+     * Item Price "Standard Buying" terbaru → BOM aktif (default dulu, terbaru) total_cost
+     * → Item.last_purchase_rate. Nilai 0 dilewati.
+     *
+     * @param  array<int,string>  $itemCodes
+     * @return array<string,float>
+     */
+    private function fallbackCostRates(array $itemCodes): array
+    {
+        $rates = [];
+        foreach (array_chunk($itemCodes, 80) as $chunk) {
+            $buying = [];
+            foreach ($this->listAll('Item Price', ['item_code', 'price_list_rate'], [
+                ['item_code', 'in', $chunk], ['price_list', '=', 'Standard Buying'],
+            ], 'modified desc') as $p) {
+                if (! isset($buying[$p['item_code']]) && (float) $p['price_list_rate'] != 0.0) {
+                    $buying[$p['item_code']] = (float) $p['price_list_rate'];
+                }
+            }
+            $bom = [];
+            foreach ($this->listAll('BOM', ['item', 'total_cost'], [
+                ['item', 'in', $chunk], ['is_active', '=', 1],
+            ], 'is_default desc, modified desc') as $b) {
+                if (! isset($bom[$b['item']]) && (float) $b['total_cost'] != 0.0) {
+                    $bom[$b['item']] = (float) $b['total_cost'];
+                }
+            }
+            $last = [];
+            foreach ($this->listAll('Item', ['name', 'last_purchase_rate'], [['name', 'in', $chunk]]) as $i) {
+                $last[$i['name']] = (float) $i['last_purchase_rate'];
+            }
+            foreach ($chunk as $code) {
+                $rates[$code] = $buying[$code] ?? $bom[$code] ?? $last[$code] ?? 0.0;
+            }
+        }
+
+        return $rates;
+    }
+
+    /**
+     * GET /api/resource/{doctype} dengan paging sampai habis.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    private function listAll(string $doctype, array $fields, array $filters, ?string $orderBy = null): array
+    {
+        $rows = [];
+        $start = 0;
+        $batch = 1000;
+        do {
+            $query = [
+                'fields' => json_encode($fields),
+                'filters' => json_encode($filters),
+                'limit_start' => $start,
+                'limit_page_length' => $batch,
+            ];
+            if ($orderBy !== null) {
+                $query['order_by'] = $orderBy;
+            }
+            $response = $this->client->get('/api/resource/'.rawurlencode($doctype), [
+                'query' => $query,
+                'timeout' => 120,
+            ]);
+            $page = json_decode($response->getBody()->getContents(), true)['data'] ?? [];
+            array_push($rows, ...$page);
+            $start += $batch;
+        } while (count($page) === $batch);
+
+        return $rows;
+    }
+
+    /**
      * Matriks pembayaran per tanggal × mode_of_payment.
      *
      * Query ke PARENT doctype "POS Invoice" (bukan child "Sales Invoice Payment",
