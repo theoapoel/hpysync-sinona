@@ -438,6 +438,13 @@ class ErpNextService
                 'item_name' => $item->product_name,
                 'qty' => $item->quantity,
                 'rate' => $netRate,
+                // price_list_rate WAJIB = rate yang dikirim. Kalau kosong, ERP mengisinya dari
+                // price list (mis. 7.500) lalu saat validasi/submit menghitung ulang
+                // rate = price_list_rate - diskon (0), sehingga rate yang diedit kasir (mis. 6.000)
+                // tertimpa, total naik, dan submit gagal 'Partial Payment ... not allowed'.
+                'price_list_rate' => $netRate,
+                'discount_percentage' => 0,
+                'discount_amount' => 0,
                 'amount' => $netAmount,
                 'uom' => $item->product->unit ?? 'Nos',
             ];
@@ -528,6 +535,11 @@ class ErpNextService
             // tempat (tidak ada Delivery Note menyusul seperti alur Delivery Order), jadi
             // invoice inilah yang berhak memotong stok.
             'update_stock' => 1,
+            // Diskon (termasuk kupon) sudah dihitung HPYSync dan dikirim lewat discount_amount.
+            // Tanpa ini ERP menjalankan apply_pricing_rule_on_transaction saat validate: satu Pricing
+            // Rule bertipe Transaction (mis. PRLE-0005, kupon DES26MYPADEL) mereset discount_amount
+            // kupon lain jadi 0 -> grand_total harga penuh -> Partial Payment (INV-20261218-0026/0027).
+            'ignore_pricing_rule' => 1,
             'apply_discount_on' => 'Net Total',
             'additional_discount_percentage' => $erpDiscPct,
             'discount_amount' => $erpDiscAmt,
